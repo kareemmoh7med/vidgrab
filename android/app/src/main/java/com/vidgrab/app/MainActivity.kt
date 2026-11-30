@@ -1,0 +1,2581 @@
+package com.vidgrab.app
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.drawable.GradientDrawable
+import android.widget.LinearLayout
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.view.View
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val GITHUB_URL = "https://github.com/AhmedDevX"
+        private const val FACEBOOK_URL = "https://www.facebook.com/share/1Bf8gwKPaJ/"
+        private const val WHATSAPP_URL = "https://wa.me/201280443768"
+        private const val REPO_URL = "https://github.com/AhmedDevX/vidgrab"
+        // ---- Support page details. PLACEHOLDERS: empty values hide the matching button.
+        // These are public in this open-source app; keep them out of README and release notes.
+        /** InstaPay payment link from InstaPay > Request money > share link (looks like https://ipn.eg/S/name/instapay/...). */
+        private const val INSTAPAY_LINK = "https://ipn.eg/S/ahmed01280443768/instapay/0OMfMX"
+        /** InstaPay address (IPA), copied to the clipboard on tap (looks like name@instapay). */
+        private const val INSTAPAY_IPA = "ahmed01280443768@instapay"
+        /** Wallet provider name shown on the button (for example "Vodafone Cash"). */
+        private const val WALLET_PROVIDER = "Orange Cash"
+        /** Wallet number, copied to the clipboard on tap. */
+        private const val WALLET_NUMBER = "01280443768"
+        /** Optional USSD code opened in the dialer (Orange Cash menu on Orange lines, from orange.eg). Empty = no dial option. */
+        private const val WALLET_USSD = "#7115#"
+        private const val INSTAPAY_PACKAGE = "com.egyptianbanks.instapay"
+        /** My Orange Egypt / Orange Max it app. */
+        private const val WALLET_APP_PACKAGE = "com.orange.mobinilandme"
+        /** Rabt repo and releases (the repo is named "rapt"). If empty, the Rabt button opens the GitHub profile. */
+        private const val RABT_URL = "https://github.com/AhmedDevX/rapt/releases/latest"
+    }
+
+    private val urlRegex = Regex("https?://\\S+")
+
+    private lateinit var urlInput: EditText
+    private lateinit var infoText: TextView
+    private lateinit var qualityGroup: android.widget.LinearLayout
+    private lateinit var progressBar: ProgressBar
+    private var glowBar: GlowProgress? = null
+    private var progressCard: View? = null
+    private var progressRunning = false
+    private lateinit var statusText: TextView
+
+    private lateinit var filesLabel: TextView
+    private lateinit var devicesHint: TextView
+    private lateinit var deviceList: ListView
+    private lateinit var sendStatus: TextView
+    private lateinit var receiveButton: Button
+    private lateinit var receiveStatus: TextView
+    private lateinit var fingerprintText: TextView
+    private lateinit var receiveQr: ImageView
+    private lateinit var sendModeGroup: com.google.android.material.button.MaterialButtonToggleGroup
+    private lateinit var sendHint: TextView
+
+    /** "nearby" (Bluetooth + Wi-Fi Direct) or "wifi" (same network). */
+    private var sendMode = "nearby"
+    private var nearbySender: NearbySender? = null
+    private var nearbyPeers = listOf<NearbyPeer>()
+    private var codeDialog: android.app.Dialog? = null
+    private var pendingNearbyAction: (() -> Unit)? = null
+    private var onNearbyDenied: (() -> Unit)? = null
+
+    private val prefs by lazy { getSharedPreferences("vidgrab_settings", MODE_PRIVATE) }
+    private val pinStore by lazy { PinStore(this) }
+    private var nsd: Nsd? = null
+    private var devices = listOf<DiscoveredDevice>()
+    private var pickedUris = listOf<Uri>()
+    private var receiving = false
+    private var offerDialog: android.app.Dialog? = null
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var directUrl: String? = null
+    private val qualityRows = mutableListOf<QualityRow>()
+    private var selectedQuality = 0
+
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val nearbyPermission =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            val ok = result.isNotEmpty() && result.values.all { it }
+            val action = pendingNearbyAction
+            val denied = onNearbyDenied
+            pendingNearbyAction = null
+            onNearbyDenied = null
+            if (ok) action?.invoke() else denied?.invoke()
+        }
+
+    /** Gallery photo as the app background: decoded with the right rotation, shrunk, saved privately. */
+    private val pickBg = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val bmp = android.graphics.ImageDecoder.decodeBitmap(
+                        android.graphics.ImageDecoder.createSource(contentResolver, uri)
+                    ) { dec, info, _ ->
+                        val m = maxOf(info.size.width, info.size.height)
+                        if (m > 1600) {
+                            val k = 1600f / m
+                            dec.setTargetSize((info.size.width * k).toInt(), (info.size.height * k).toInt())
+                        }
+                        dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                    Ui.photoFile(this@MainActivity).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 88, it) }
+                    true
+                } catch (_: Throwable) { false }
+            }
+            if (ok) {
+                prefs.edit().putString("theme", "photo").apply()
+                recreate()
+            } else Toast.makeText(this@MainActivity, R.string.bg_failed, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val iconAliases = listOf(
+        "IconSand" to R.string.icon_sand, "IconOcean" to R.string.icon_ocean, "IconRose" to R.string.icon_rose,
+        "IconGreen" to R.string.icon_green, "IconDark" to R.string.icon_dark,
+        "IconGlass" to R.string.icon_glass, "IconGlassDark" to R.string.icon_glass_dark)
+
+    private fun aliasEnabled(name: String): Boolean {
+        val st = packageManager.getComponentEnabledSetting(android.content.ComponentName(this, "com.vidgrab.app.$name"))
+        return st == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+            (st == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && name == "IconSand")
+    }
+
+    private fun showIconPicker() {
+        val cur = iconAliases.indexOfFirst { aliasEnabled(it.first) }.coerceAtLeast(0)
+        GlassMenu.show(this, getString(R.string.icon_pick), iconAliases.mapIndexed { which, (_, res) ->
+            GlassMenu.Entry(R.drawable.ic_palette, getString(res), false, which == cur) {
+                // Enable the chosen alias first, then disable the others, so the app always has a launcher icon.
+                iconAliases.forEachIndexed { i, (n, _) ->
+                    if (i == which) packageManager.setComponentEnabledSetting(
+                        android.content.ComponentName(this, "com.vidgrab.app.$n"),
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+                }
+                iconAliases.forEachIndexed { i, (n, _) ->
+                    if (i != which) packageManager.setComponentEnabledSetting(
+                        android.content.ComponentName(this, "com.vidgrab.app.$n"),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+                }
+                Toast.makeText(this, R.string.icon_note, Toast.LENGTH_LONG).show()
+            }
+        })
+    }
+
+    private var dlFolderRefresh: (() -> Unit)? = null
+    private val pickDlFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val rw = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            contentResolver.takePersistableUriPermission(uri, rw)
+        } catch (_: Exception) {
+            toast(getString(R.string.dlset_folder_fail)); return@registerForActivityResult
+        }
+        DlPrefs.treeUri(this)?.let { old ->
+            if (old != uri.toString()) try { contentResolver.releasePersistableUriPermission(Uri.parse(old), rw) } catch (_: Exception) {}
+        }
+        DlPrefs.setTreeUri(this, uri.toString())
+        dlFolderRefresh?.invoke()
+        refreshLibraries()
+    }
+
+    private val pickFiles =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!uris.isNullOrEmpty()) {
+                pickedUris = uris
+                filesLabel.text = uris.joinToString(", ") { displayName(it) }.take(400)
+            }
+        }
+
+    // Three imports, all in the Player tab: videos (Videos page), songs (Songs page), shared playlist files (Playlists page).
+    private val importVideo =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!uris.isNullOrEmpty()) importAudioFiles(uris)
+        }
+    private val importAudio =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!uris.isNullOrEmpty()) importAudioFiles(uris)
+        }
+    private val importPlaylist =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!uris.isNullOrEmpty()) importAudioFiles(uris)
+        }
+
+    // ---- long imports and exports: one at a time, streamed file by file, with a progress card and a Stop button.
+    private val opCancel = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var opRunning = false
+    private var exportPending: List<LibItem> = emptyList()
+    private val exportTree =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            val chosen = exportPending
+            exportPending = emptyList()
+            if (tree != null && chosen.isNotEmpty()) exportFiles(tree, chosen)
+        }
+
+    private fun startExport(chosen: List<LibItem>) {
+        if (opRunning) { Toast.makeText(this, R.string.op_busy, Toast.LENGTH_SHORT).show(); return }
+        exportPending = chosen
+        exportTree.launch(null)
+    }
+
+    /** Copy [input] to [out] in 256 KB steps, reporting bytes as they go. False when the user pressed Stop. */
+    private fun copyWithProgress(input: java.io.InputStream, out: java.io.OutputStream, onBytes: (Long) -> Unit): Boolean {
+        val buf = ByteArray(256 * 1024)
+        var total = 0L
+        while (true) {
+            if (opCancel.get()) return false
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+            total += n
+            onBytes(total)
+        }
+        return true
+    }
+
+    /** Progress to the card, at most about four times a second so a long copy never floods the main thread. */
+    private fun progressPoster(): (String, String, Float) -> Unit {
+        var last = 0L
+        return { title, detail, fraction ->
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - last >= 250 || fraction >= 1f) {
+                last = now
+                runOnUiThread { playerHub?.showProgress(title, detail, fraction) }
+            }
+        }
+    }
+
+    private fun beginOp(): Boolean {
+        if (opRunning) { Toast.makeText(this, R.string.op_busy, Toast.LENGTH_SHORT).show(); return false }
+        opRunning = true; opCancel.set(false)
+        return true
+    }
+
+    private fun endOp(msg: String) {
+        opRunning = false
+        runOnUiThread {
+            playerHub?.hideProgress()
+            refreshLibraries()
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun exportFiles(tree: Uri, files: List<LibItem>) {
+        if (!beginOp()) return
+        val post = progressPoster()
+        Thread {
+            var ok = 0; var failed = 0
+            val sizes = files.map { querySize(it.uri) }
+            val known = sizes.all { it > 0 }
+            val totalBytes = sizes.sumOf { it.coerceAtLeast(0) }
+            var doneBytes = 0L
+            val root = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+            for ((i, f) in files.withIndex()) {
+                if (opCancel.get()) break
+                val title = getString(R.string.op_exporting, i + 1, files.size)
+                post(title, f.name, if (known && totalBytes > 0) doneBytes.toFloat() / totalBytes else i.toFloat() / files.size)
+                var doc: Uri? = null
+                try {
+                    val mime = contentResolver.getType(f.uri) ?: if (f.kind == FileKind.VIDEO) "video/*" else "audio/*"
+                    doc = android.provider.DocumentsContract.createDocument(contentResolver, root, mime, f.name)
+                        ?: throw java.io.IOException("create")
+                    val src = contentResolver.openInputStream(f.uri) ?: throw java.io.IOException("read")
+                    val dst = contentResolver.openOutputStream(doc) ?: throw java.io.IOException("write")
+                    val base = doneBytes
+                    val finished = src.use { input -> dst.use { out ->
+                        copyWithProgress(input, out) { b ->
+                            post(title, f.name, if (known && totalBytes > 0) (base + b).toFloat() / totalBytes else (i + 0.5f) / files.size)
+                        }
+                    } }
+                    if (finished) { ok++; doneBytes += sizes[i].coerceAtLeast(0) }
+                    else try { android.provider.DocumentsContract.deleteDocument(contentResolver, doc) } catch (_: Exception) { }
+                } catch (_: Exception) {
+                    try { doc?.let { android.provider.DocumentsContract.deleteDocument(contentResolver, it) } } catch (_: Exception) { }
+                    if (!opCancel.get()) failed++
+                }
+            }
+            var msg = getString(R.string.export_result, ok)
+            if (failed > 0) msg += " \u00b7 " + getString(R.string.import_failed, failed)
+            if (opCancel.get()) msg += " \u00b7 " + getString(R.string.op_stopped)
+            endOp(msg)
+        }.start()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        applyTheme()
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        urlInput = findViewById(R.id.urlInput)
+        infoText = findViewById(R.id.infoText)
+        qualityGroup = findViewById(R.id.qualityGroup)
+        progressBar = findViewById(R.id.progressBar)
+        statusText = findViewById(R.id.statusText)
+        // Glass card with the animated progress bar replaces the plain bar + text.
+        (progressBar.parent as? LinearLayout)?.let { col ->
+            val dp = resources.displayMetrics.density
+            val at = col.indexOfChild(progressBar)
+            col.removeView(progressBar); col.removeView(statusText)
+            glowBar = GlowProgress(this)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    cornerRadius = 20 * dp; setColor(getColor(R.color.card_fill))
+                    setStroke(dp.toInt().coerceAtLeast(1), getColor(R.color.card_stroke))
+                }
+                setPadding((16 * dp).toInt(), (14 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
+                addView(glowBar, LinearLayout.LayoutParams(-1, -2))
+                addView(statusText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+            }
+            card.visibility = View.GONE
+            progressCard = card
+            col.addView(card, at, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (12 * dp).toInt() })
+        }
+        filesLabel = findViewById(R.id.filesLabel)
+        devicesHint = findViewById(R.id.devicesHint)
+        deviceList = findViewById(R.id.deviceList)
+        sendStatus = findViewById(R.id.sendStatus)
+        receiveButton = findViewById(R.id.receiveButton)
+        receiveStatus = findViewById(R.id.receiveStatus)
+        fingerprintText = findViewById(R.id.fingerprintText)
+        receiveQr = findViewById(R.id.receiveQr)
+
+        window.setBackgroundDrawable(Ui.background(this))
+        QUALITIES.forEachIndexed { index, q ->
+            val row = QualityRow(this, q) { selectQuality(index) }
+            qualityGroup.addView(row.view)
+            row.view.translationY = 36f
+            row.view.animate().translationY(0f).setDuration(280).setStartDelay(index * 45L).start()
+            qualityRows += row
+        }
+        selectQuality(0)
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.downloadButton).apply {
+            backgroundTintList = null
+            setBackgroundResource(R.drawable.btn_gradient)
+            setTextColor(0xFF2A1F14.toInt())
+        }
+
+        setupSearch()
+        setupBrowser()
+        findViewById<Button>(R.id.fetchButton).setOnClickListener { fetchInfo() }
+        findViewById<Button>(R.id.downloadButton).setOnClickListener { startDownload() }
+        findViewById<Button>(R.id.updateEngineButton).setOnClickListener { updateEngine() }
+        refreshEngineVersion()
+        findViewById<Button>(R.id.pickFilesButton).setOnClickListener {
+            pickFiles.launch(arrayOf("*/*"))
+        }
+        findViewById<Button>(R.id.refreshDevicesButton).setOnClickListener { refreshDevices() }
+        findViewById<Button>(R.id.pairSendButton).setOnClickListener { pairAndSend() }
+        findViewById<Button>(R.id.openShareButton).setOnClickListener {
+            startActivity(Intent(this, ShareActivity::class.java))
+        }
+        receiveButton.setOnClickListener { toggleReceive() }
+        setupSendMode()
+
+        setupBottomNav()
+        setupSettings()
+        setupSettingsMenu()
+        styleUrlBar()
+        buildHomeHero()
+        buildSubtitleRow()
+        findViewById<TextView>(R.id.versionPill).text =
+            "v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "" })
+        showOwnFingerprint()
+        Updater.checkOnOpen(this)
+
+        findViewById<Button>(R.id.helpButton).setOnClickListener { showHelp() }
+        findViewById<Button>(R.id.githubButton).setOnClickListener { openInApp(GITHUB_URL, "com.github.android") }
+        findViewById<Button>(R.id.facebookButton).setOnClickListener { openInApp(FACEBOOK_URL, "com.facebook.katana", "com.facebook.lite") }
+        findViewById<Button>(R.id.whatsappButton).setOnClickListener { openInApp(WHATSAPP_URL, "com.whatsapp", "com.whatsapp.w4b") }
+        findViewById<Button>(R.id.starButton).setOnClickListener { openLink(REPO_URL) }
+        findViewById<Button>(R.id.instapayButton).apply {
+            visibility = if (INSTAPAY_IPA.isEmpty() && INSTAPAY_LINK.isEmpty()) View.GONE else View.VISIBLE
+            text = getString(R.string.support_instapay) + if (INSTAPAY_IPA.isEmpty()) "" else "\n" + INSTAPAY_IPA
+            setOnClickListener { supportInstaPay() }
+        }
+        findViewById<Button>(R.id.walletButton).apply {
+            visibility = if (WALLET_NUMBER.isEmpty()) View.GONE else View.VISIBLE
+            text = getString(R.string.support_wallet) + "\n" +
+                (if (WALLET_PROVIDER.isEmpty()) "" else "$WALLET_PROVIDER: ") + WALLET_NUMBER
+            setOnClickListener { supportWallet() }
+        }
+        // Rabt row: opens the Rabt releases page; falls back to the GitHub profile if RABT_URL is empty.
+        findViewById<View>(R.id.rabtButton).setOnClickListener {
+            openLink(if (RABT_URL.isNotEmpty()) RABT_URL else GITHUB_URL)
+        }
+        if (!prefs.getBoolean("welcome_shown", false)) {
+            prefs.edit().putBoolean("welcome_shown", true).apply()
+            WhatsNew.markSeen(this)
+            showWelcome()
+        } else {
+            WhatsNew.showWhenReady(this)
+        }
+        // Once per install/update: ask which offline translation languages to download (skippable).
+        TransPacks.maybeAsk(this)
+
+        handleIntent(intent)
+        lifecycleScope.launch {
+            ProgressBus.state.collect { s -> s?.let { render(it) } }
+        }
+        lifecycleScope.launch {
+            ReceiveBus.state.collect { s -> renderReceive(s) }
+        }
+        lifecycleScope.launch {
+            ReceiveBus.pendingCode.collect { pair ->
+                if (pair == null) {
+                    codeDialog?.dismiss()
+                    codeDialog = null
+                } else if (codeDialog?.isShowing != true) {
+                    showIncomingCode(pair.first, pair.second)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            ReceiveBus.pendingOffer.collect { text ->
+                if (text != null) {
+                    if (offerDialog?.isShowing != true) showOfferDialog(text)
+                } else {
+                    offerDialog?.dismiss()
+                    offerDialog = null
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private var browser: BrowserPage? = null
+    private var youtube: YouTubePage? = null
+
+    private fun setupBrowser() {
+        val b = BrowserPage(
+            this,
+            onDownloadPage = { url ->
+                urlInput.setText(url)
+                navBar.select(0)
+                fetchInfo()
+            },
+            onFileDownload = { req -> startFileDownload(req) },
+        )
+        b.build()
+        findViewById<android.widget.FrameLayout>(R.id.pageBrowse).addView(b.root)
+        browser = b
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onStart() {
+        super.onStart()
+        AppLock.onStart(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        AppLock.onStop(this)
+    }
+
+    override fun onBackPressed() {
+        if (AppLock.locked()) { moveTaskToBack(true); return }
+        val onBrowse = findViewById<View>(R.id.pageBrowse).visibility == View.VISIBLE
+        if (onBrowse) {
+            if (browser?.onBack() == true) return
+            navBar.select(0); return      // leave Browse, back to the Download page
+        }
+        val onSendOrReceive = findViewById<View>(R.id.pageSend).visibility == View.VISIBLE ||
+            findViewById<View>(R.id.pageReceive).visibility == View.VISIBLE
+        if (onSendOrReceive) { navBar.select(4); return }   // back to the Share hub
+        val onYoutube = findViewById<View>(R.id.pageYoutube).visibility == View.VISIBLE
+        if (onYoutube && youtube?.onBack() == true) return
+        if (findViewById<View>(R.id.pagePlayer).visibility == View.VISIBLE && playerHub?.onBack() == true) return
+        if (settingsSub != null) { closeSettingsSub(); return }
+        super.onBackPressed()
+    }
+
+    private fun startFileDownload(req: BrowserPage.FileRequest) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        startService(
+            Intent(this, DownloadService::class.java)
+                .putExtra(DownloadService.EXTRA_URL, req.url)
+                .putExtra(DownloadService.EXTRA_DIRECT, true)
+                .putExtra(DownloadService.EXTRA_USER_AGENT, req.userAgent)
+                .putExtra(DownloadService.EXTRA_COOKIE, req.cookie)
+                .putExtra(DownloadService.EXTRA_REFERER, req.referer)
+        )
+        toast(getString(R.string.download_starting))
+    }
+
+    // ------------------------------------------------------------- search
+
+    private fun setupSearch() {
+        val input = findViewById<EditText>(R.id.searchInput)
+        val go = { runSearch(input.text.toString()) }
+        findViewById<Button>(R.id.searchButton).setOnClickListener { go() }
+        input.setOnEditorActionListener { _, _, _ -> go(); true }
+    }
+
+    private fun runSearch(q: String) {
+        if (q.isBlank()) return
+        val status = findViewById<TextView>(R.id.searchStatus)
+        val box = findViewById<android.widget.LinearLayout>(R.id.searchResults)
+        status.text = getString(R.string.searching)
+        box.removeAllViews()
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try { Result.success(Search.run(this@MainActivity, q)) }
+                catch (e: Exception) { Result.failure(e) }
+            }
+            res.onFailure {
+                status.text = getString(R.string.search_failed,
+                    "[yt-dlp ${Engine.version(this@MainActivity)}] ${it.message}".take(300))
+            }
+            res.onSuccess { hits ->
+                status.text = if (hits.isEmpty()) getString(R.string.search_none) else ""
+                hits.forEachIndexed { i, h ->
+                    val r = resultRow(h)
+                    r.alpha = 0f
+                    r.animate().alpha(1f).setDuration(220).setStartDelay(i * 30L).start()
+                    box.addView(r)
+                }
+            }
+        }
+    }
+
+    private fun resultRow(h: SearchHit): View {
+        val dp = resources.displayMetrics.density
+        val row = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+            isClickable = true
+            isFocusable = true
+            setBackgroundResource(android.R.drawable.list_selector_background)
+        }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = null
+        }
+        row.addView(thumb, android.widget.LinearLayout.LayoutParams(
+            (112 * dp).toInt(), (63 * dp).toInt()))
+        val meta = listOf(h.channel, Search.formatDuration(h.durationSec))
+            .filter { it.isNotEmpty() }.joinToString(" - ")
+        val tv = TextView(this).apply {
+            text = if (meta.isEmpty()) h.title else "${h.title}\n$meta"
+            maxLines = 3
+            setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+        }
+        row.addView(tv, android.widget.LinearLayout.LayoutParams(
+            0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.setOnClickListener {
+            collapseResults(row)
+            urlInput.setText(h.url)
+            fetchInfo()
+            findViewById<android.widget.ScrollView>(R.id.downloadScroll).smoothScrollTo(0, 0)
+        }
+        lifecycleScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                try {
+                    java.net.URL(h.thumbUrl).openStream().use {
+                        android.graphics.BitmapFactory.decodeStream(it)
+                    }
+                } catch (_: Exception) { null }
+            }
+            if (bmp != null) thumb.setImageBitmap(bmp)
+        }
+        return row
+    }
+
+    override fun onDestroy() {
+        browser?.destroy()
+        youtube?.destroy()
+        offerDialog?.dismiss()
+        offerDialog = null
+        nsd?.close()
+        nsd = null
+        nearbySender?.close()
+        nearbySender = null
+        codeDialog?.dismiss()
+        codeDialog = null
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------- navigation
+
+    private lateinit var navBar: NavBar
+    private var library: LibraryPage? = null
+    private var playerHub: LibraryPage? = null
+
+    /** Refreshes the Downloads list and the Player tab (they show the same files). */
+    private fun refreshLibraries() { library?.refresh(); playerHub?.refresh() }
+
+    private lateinit var allPages: List<View>
+
+    private fun showOnly(page: View) {
+        allPages.forEach { it.visibility = if (it === page) View.VISIBLE else View.GONE }
+        page.alpha = 0f
+        page.animate().alpha(1f).setDuration(180).start()
+    }
+
+    /** Share hub: two big buttons, Send and Receive. */
+    private fun buildSharePage(): View {
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            setPadding(px(24), px(24), px(24), px(24))
+            visibility = View.GONE
+        }
+        fun big(icon: Int, label: Int, onClick: () -> Unit) = com.google.android.material.button.MaterialButton(this).apply {
+            text = getString(label); textSize = 18f
+            setIconResource(icon); iconGravity = com.google.android.material.button.MaterialButton.ICON_GRAVITY_TEXT_START
+            iconSize = px(28); iconPadding = px(12)
+            cornerRadius = px(30)
+            minimumHeight = px(84)
+            setOnClickListener { onClick() }
+        }
+        col.addView(big(R.drawable.ic_send, R.string.tab_send) {
+            showOnly(findViewById(R.id.pageSend)); ensureDiscovery()
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = px(16) })
+        col.addView(big(R.drawable.ic_inbox, R.string.tab_receive) {
+            showOnly(findViewById(R.id.pageReceive))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = px(16) })
+        col.addView(big(R.drawable.ic_share, R.string.share_app) { shareApp() }, LinearLayout.LayoutParams(-1, -2))
+        (findViewById<View>(R.id.pageBrowse).parent as android.view.ViewGroup).addView(
+            col, android.view.ViewGroup.LayoutParams(-1, -1))
+        return col
+    }
+
+    private fun setupBottomNav() {
+        val pageShare = buildSharePage()
+        val pageDownload = findViewById<View>(R.id.pageDownload)
+        val pageLibrary = findViewById<View>(R.id.pageLibrary)
+        val pageYoutube = findViewById<View>(R.id.pageYoutube)
+        val pageSettings = findViewById<View>(R.id.pageSettings)
+        val pagePlayer = findViewById<View>(R.id.pagePlayer)
+        allPages = listOf(pageDownload, pageYoutube, pageLibrary, pagePlayer, findViewById(R.id.pageBrowse),
+            findViewById(R.id.pageSend), findViewById(R.id.pageReceive), pageSettings, pageShare)
+        val yt = YouTubePage(this) { url -> showDownloadPicker(url) }.also { it.build() }
+        youtube = yt
+        findViewById<android.widget.FrameLayout>(R.id.pageYoutube).addView(yt.root)
+        val lib = LibraryPage(this).also { it.build() }
+        library = lib
+        findViewById<android.widget.FrameLayout>(R.id.pageLibrary).addView(lib.root)
+        val hubPage = LibraryPage(this, hub = true).also {
+            it.onImportVideo = { importVideo.launch(arrayOf("video/*")) }
+            it.onImportAudio = { importAudio.launch(arrayOf("audio/*")) }
+            it.onExportItems = { chosen -> startExport(chosen) }
+            it.onCancelOp = { opCancel.set(true) }
+            it.onImportPlaylist = { importPlaylist.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }
+            it.build()
+        }
+        playerHub = hubPage
+        findViewById<android.widget.FrameLayout>(R.id.pagePlayer).addView(hubPage.root)
+        // Four main tabs plus Settings: Download, Downloads, YouTube, Share, Settings.
+        navBar = NavBar(this, listOf(
+            NavBar.Item(R.id.nav_download, R.drawable.ic_download, R.string.tab_download),
+            NavBar.Item(R.id.nav_library, R.drawable.ic_folder, R.string.tab_library),
+            NavBar.Item(R.id.nav_player, R.drawable.ic_play, R.string.tab_player),
+            NavBar.Item(R.id.nav_youtube, R.drawable.ic_play, R.string.tab_youtube),
+            NavBar.Item(R.id.nav_send, R.drawable.ic_share, R.string.tab_share),
+            NavBar.Item(R.id.nav_settings, R.drawable.ic_gear, R.string.tab_settings),
+        )) { idx ->
+            when (idx) {
+                0 -> showOnly(pageDownload)
+                1 -> { showOnly(pageLibrary); library?.refresh() }
+                2 -> { showOnly(pagePlayer); playerHub?.refresh() }
+                3 -> { showOnly(pageYoutube); openYoutubeTab() }
+                4 -> showOnly(pageShare)
+                else -> showOnly(pageSettings)
+            }
+        }
+        findViewById<android.widget.FrameLayout>(R.id.navHost).addView(navBar.view)
+        navBar.select(0)
+    }
+
+    // ------------------------------------------------------------- settings
+
+    private fun applyTheme() {
+        when (prefs.getString("theme", "dark")) {
+            "light" -> {
+                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
+                setTheme(R.style.Theme_VidGrab)
+            }
+            "glass" -> {
+                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
+                setTheme(R.style.Theme_VidGrab_Glass)
+            }
+            else -> {
+                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
+                setTheme(R.style.Theme_VidGrab)
+                // Custom colour: also try Material's tonal palette from the picked colour (Android 11+, best effort).
+                val accent = Ui.customAccent(this)
+                if (prefs.getString("theme", "dark") == "custom" && accent != null && Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        com.google.android.material.color.DynamicColors.applyToActivityIfAvailable(
+                            this,
+                            com.google.android.material.color.DynamicColorsOptions.Builder().setContentBasedSource(accent).build()
+                        )
+                    } catch (_: Throwable) { }
+                }
+            }
+        }
+    }
+
+    private fun showColorPicker() {
+        val dp = resources.displayMetrics.density
+        val wheel = ColorWheelView(this)
+        Ui.customAccent(this)?.let { wheel.setColor(it) }
+        val preview = View(this).apply { setBackgroundColor(wheel.color) }
+        val seek = android.widget.SeekBar(this).apply {
+            max = 100
+            progress = (wheel.brightness * 100).toInt()
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    wheel.setBrightness(p / 100f)
+                }
+                override fun onStartTrackingTouch(s: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(s: android.widget.SeekBar?) {}
+            })
+        }
+        wheel.onChange = { preview.setBackgroundColor(it) }
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(0, (4 * dp).toInt(), 0, 0)
+            addView(wheel, android.widget.LinearLayout.LayoutParams(-1, -2))
+            addView(TextView(context).apply { text = getString(R.string.accent_brightness); setTextColor(0xFFD9CDBF.toInt()) })
+            addView(seek)
+            addView(preview, android.widget.LinearLayout.LayoutParams(-1, (28 * dp).toInt()))
+        }
+        val parts = GlassDialog.build(this, getString(R.string.accent_title), null,
+            getString(R.string.accent_apply), {
+                prefs.edit().putInt("accent_color", wheel.color).putString("theme", "custom").apply()
+                recreate()
+            }, getString(android.R.string.cancel), null, positiveIcon = R.drawable.ic_check)
+        parts.body.addView(box, android.widget.LinearLayout.LayoutParams(-1, -2))
+        parts.dialog.show()
+    }
+
+    // ---- Settings as a menu of grouped glass cards; each row opens its own sub-page ----
+    private var settingsSub: View? = null
+    private var settingsMenu: View? = null
+    private var settingsHeader: View? = null
+    private var settingsTitleViews: List<View> = emptyList()
+
+    private fun closeSettingsSub() {
+        settingsSub?.visibility = View.GONE
+        settingsSub = null
+        settingsHeader?.visibility = View.GONE
+        settingsMenu?.visibility = View.VISIBLE
+        settingsTitleViews.forEach { it.visibility = View.VISIBLE }
+        findViewById<View>(R.id.pageSettings).scrollTo(0, 0)
+    }
+
+    // ------------------------------------------------------------ subtitles
+
+    private var subInfo: SubInfo? = null
+    private var subSel: SubSel? = null
+    private var subRow: View? = null
+    private var subValue: TextView? = null
+
+    private fun subLangPref() = prefs.getString("sub_lang", "ar") ?: "ar"
+
+    /** Called after a link was read: sets the automatic choice from the Settings defaults. */
+    private fun onSubInfo(info: SubInfo?) {
+        subInfo = info
+        subSel = info?.let {
+            Subs.autoChoice(it, prefs.getBoolean("sub_auto", true), subLangPref(),
+                prefs.getBoolean("sub_allow_auto", true), prefs.getBoolean("sub_save_always", true))
+        }
+        refreshSubRow()
+    }
+
+    private fun describeSub(sel: SubSel?): String {
+        if (sel == null) return getString(R.string.subs_none)
+        val name = Subs.languageName(sel.lang)
+        val info = subInfo
+        return when {
+            sel.kind == SubKind.REAL -> name
+            info != null && sel.lang in info.autoOrig -> "$name (${getString(R.string.subs_auto_tag)})"
+            else -> "$name (${getString(R.string.subs_translated_tag)})"
+        }
+    }
+
+    private fun refreshSubRow() {
+        val row = subRow ?: return
+        val q = QUALITIES[selectedQuality.coerceIn(0, QUALITIES.size - 1)]
+        row.visibility = if (subInfo?.any == true && !q.audioOnly && playlistPicked == null) View.VISIBLE else View.GONE
+        subValue?.text = describeSub(subSel) + "  \u00b7  " + getString(R.string.subs_tap_change)
+    }
+
+    /** A glass row under the quality list: tap to choose subtitles for this video. */
+    private fun buildSubtitleRow() {
+        val qg = findViewById<View>(R.id.qualityGroup) ?: return
+        val parent = qg.parent as? LinearLayout ?: return
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val card = com.google.android.material.card.MaterialCardView(this).apply {
+            radius = 22 * dp
+            isClickable = true; isFocusable = true
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(8), 0, px(4)) }
+            setOnClickListener { showSubtitlePicker() }
+        }
+        val line = LinearLayout(this).apply {
+            isClickable = true; isFocusable = true
+            setOnClickListener { showSubtitlePicker() }
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(px(18), px(14), px(18), px(14))
+        }
+        line.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_file); setColorFilter(0xFFD9BC90.toInt())
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(px(24), px(24)))
+        val tx = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tx.addView(TextView(this).apply {
+            text = getString(R.string.subs_title); textSize = 16f; paint.isFakeBoldText = true
+            setTextColor(Ui.primaryText(this@MainActivity))
+        })
+        val value = TextView(this).apply {
+            textSize = 14f; setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, px(2), 0, 0)
+        }
+        tx.addView(value)
+        line.addView(tx, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = px(14) })
+        card.addView(line)
+        parent.addView(card, parent.indexOfChild(qg) + 1)
+        subRow = card; subValue = value
+    }
+
+    private fun showSubtitlePicker() {
+        val info = subInfo ?: return
+        SubtitleChooser.show(this, info) { subSel = it; refreshSubRow() }
+    }
+
+    // ------------------------------------------------- shared settings card bits
+
+    private fun newOptionsCard(col: LinearLayout): Pair<View, LinearLayout> {
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val card = com.google.android.material.card.MaterialCardView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(6), 0, px(6)) }
+            radius = 26 * dp
+            visibility = View.GONE
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(px(18), px(10), px(18), px(14))
+        }
+        card.addView(inner); col.addView(card)
+        return card to inner
+    }
+
+    private fun switchLine(inner: LinearLayout, key: String, def: Boolean, title: Int, hint: Int) {
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val line = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, px(10), 0, px(10))
+        }
+        val tx = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tx.addView(TextView(this).apply {
+            text = getString(title); textSize = 17f; paint.isFakeBoldText = true
+            setTextColor(Ui.primaryText(this@MainActivity))
+        })
+        tx.addView(TextView(this).apply {
+            text = getString(hint); textSize = 13f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, px(2), 0, 0)
+        })
+        line.addView(tx, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = px(12) })
+        line.addView(androidx.appcompat.widget.SwitchCompat(this).apply {
+            isChecked = prefs.getBoolean(key, def)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply() }
+        })
+        inner.addView(line)
+    }
+
+    /** An outlined button that shows the current value and opens a single-choice list. */
+    private fun choiceButton(inner: LinearLayout, label: Int, current: () -> String,
+                             choices: () -> List<Pair<String, () -> Unit>>) {
+        val dp = resources.displayMetrics.density
+        val b = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            isAllCaps = false
+        }
+        fun refresh() { b.text = getString(label) + ": " + current() }
+        refresh()
+        b.setOnClickListener {
+            val list = choices()
+            GlassMenu.show(this, getString(label), list.map { c ->
+                GlassMenu.Entry(R.drawable.ic_check, c.first, false, c.first == current()) { c.second(); refresh() }
+            })
+        }
+        inner.addView(b, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+    }
+
+    /** Settings > Subtitles: the defaults used when a video is read. */
+    private fun buildSubtitlesCard(col: LinearLayout): View {
+        val (card, inner) = newOptionsCard(col)
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.subs_settings_intro); textSize = 13f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (6 * resources.displayMetrics.density).toInt(), 0, 0)
+        })
+        switchLine(inner, "sub_auto", true, R.string.subs_auto_pick, R.string.subs_auto_pick_hint)
+        choiceButton(inner, R.string.subs_default_lang, { Subs.languageName(subLangPref()) }, {
+            listOf("ar", "en", "fr", "de", "es", "it", "pt", "tr", "ru", "hi", "ur", "id", "zh", "ja", "ko").map { c ->
+                Subs.languageName(c) to { prefs.edit().putString("sub_lang", c).apply() }
+            }
+        })
+        switchLine(inner, "sub_allow_auto", true, R.string.subs_allow_auto, R.string.subs_allow_auto_hint)
+        switchLine(inner, "sub_save_always", true, R.string.subs_save_always, R.string.subs_save_always_hint)
+        buildPacksRow(inner)
+        choiceButton(inner, R.string.subs_save_as, {
+            getString(when (prefs.getInt("sub_save", 2)) { 0 -> R.string.subs_save_embed; 1 -> R.string.subs_save_file; else -> R.string.subs_save_both })
+        }, {
+            listOf(
+                getString(R.string.subs_save_embed) to { prefs.edit().putInt("sub_save", 0).apply() },
+                getString(R.string.subs_save_file) to { prefs.edit().putInt("sub_save", 1).apply() },
+                getString(R.string.subs_save_both) to { prefs.edit().putInt("sub_save", 2).apply() },
+            )
+        })
+        return card
+    }
+
+    /** Settings > Subtitles: which offline translation packs are on the phone, and a button to manage them. */
+    private fun buildPacksRow(inner: LinearLayout) {
+        val dp = resources.displayMetrics.density
+        val status = TextView(this).apply {
+            textSize = 13f; setTextColor(Ui.secondaryText(this@MainActivity))
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+            text = getString(R.string.packs_status_checking)
+        }
+        TransPacks.downloadedAsync { have ->
+            if (isFinishing || isDestroyed) return@downloadedAsync
+            status.text = if (have.isEmpty()) getString(R.string.packs_status_none)
+            else getString(R.string.packs_status_have, have.sorted().joinToString(", ") { Subs.languageName(it) })
+        }
+        inner.addView(status)
+        inner.addView(com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            isAllCaps = false
+            text = getString(R.string.packs_manage)
+            setOnClickListener {
+                TransPacks.downloadedAsync { have ->
+                    if (!isFinishing && !isDestroyed) TransPacks.showPicker(this@MainActivity, have)
+                }
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+    }
+
+    /** Settings > App lock: optional, phone fingerprint / screen lock or an own PIN. */
+    private fun buildAppLockCard(col: LinearLayout): View {
+        val dp = resources.displayMetrics.density
+        val (card, inner) = newOptionsCard(col)
+        val line = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, (10 * dp).toInt(), 0, (10 * dp).toInt())
+        }
+        val tx = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tx.addView(TextView(this).apply {
+            text = getString(R.string.lock_switch); textSize = 17f; paint.isFakeBoldText = true
+            setTextColor(Ui.primaryText(this@MainActivity))
+        })
+        val status = TextView(this).apply {
+            textSize = 13f; setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (2 * dp).toInt(), 0, 0)
+        }
+        tx.addView(status)
+        line.addView(tx, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = (12 * dp).toInt() })
+        val sw = androidx.appcompat.widget.SwitchCompat(this).apply { isSaveEnabled = false }
+        line.addView(sw)
+        inner.addView(line)
+        val change = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.lock_change_pin); isAllCaps = false
+        }
+        inner.addView(change, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+        fun refresh() {
+            val on = AppLock.enabled(this)
+            sw.isChecked = on
+            status.text = getString(when {
+                !on -> R.string.lock_hint
+                AppLock.method(this) == "pin" -> R.string.lock_method_pin
+                else -> R.string.lock_method_phone
+            })
+            change.visibility = if (on && AppLock.method(this) == "pin") View.VISIBLE else View.GONE
+        }
+        change.setOnClickListener { AppLock.askPin(this) { AppLock.setPinDialog(this) { toast(getString(R.string.lock_on_msg)) } } }
+        // A click listener (not a checked-changed one): the switch is moved only after the user has proved who they are.
+        sw.setOnClickListener {
+            val wantOn = sw.isChecked
+            sw.isChecked = !wantOn
+            if (wantOn) {
+                GlassMenu.show(this, getString(R.string.lock_choose), listOf(
+                    GlassMenu.Entry(R.drawable.ic_shield, getString(R.string.lock_phone)) {
+                        if (!AppLock.canPhoneAuth(this)) { toast(getString(R.string.lock_no_phone)) }
+                        else AppLock.phoneAuth(this, getString(R.string.lock_confirm_title), flow = true) {
+                            AppLock.enable(this, "phone"); AppLock.unlocked = true; refresh(); toast(getString(R.string.lock_on_msg))
+                        }
+                    },
+                    GlassMenu.Entry(R.drawable.ic_lock, getString(R.string.lock_pin)) {
+                        AppLock.setPinDialog(this) {
+                            AppLock.enable(this, "pin"); AppLock.unlocked = true; refresh(); toast(getString(R.string.lock_on_msg))
+                        }
+                    },
+                ))
+            } else {
+                AppLock.confirm(this) { AppLock.disable(this); refresh(); toast(getString(R.string.lock_off_msg)) }
+            }
+        }
+        refresh()
+        return card
+    }
+
+    /** Settings > Downloads: folder, how many at once, speed limit, mobile data. */
+    private fun buildDownloadsCard(col: LinearLayout): View {
+        val dp = resources.displayMetrics.density
+        val (card, inner) = newOptionsCard(col)
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.dlset_intro); textSize = 13f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (6 * dp).toInt(), 0, 0)
+        })
+        val folderBtn = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { isAllCaps = false }
+        val resetBtn = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            isAllCaps = false; text = getString(R.string.dlset_folder_default)
+        }
+        fun refreshFolder() {
+            val t = DlPrefs.treeUri(this)
+            folderBtn.text = getString(R.string.dlset_folder) + ": " + (t?.let { SaveTarget.folderLabel(Uri.parse(it)) } ?: getString(R.string.dlset_folder_default_name))
+            resetBtn.visibility = if (t != null) View.VISIBLE else View.GONE
+        }
+        dlFolderRefresh = { refreshFolder() }
+        folderBtn.setOnClickListener { pickDlFolder.launch(null) }
+        resetBtn.setOnClickListener { DlPrefs.setTreeUri(this, null); refreshFolder(); refreshLibraries() }
+        refreshFolder()
+        inner.addView(folderBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+        inner.addView(resetBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (4 * dp).toInt() })
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.dlset_folder_hint); textSize = 12.5f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (4 * dp).toInt(), 0, (6 * dp).toInt())
+        })
+        choiceButton(inner, R.string.dlset_max_wifi, { DlPrefs.maxWifi(this).toString() }, {
+            (1..DlPrefs.MAX_ALLOWED).map { n -> n.toString() to { DlPrefs.setMaxWifi(this, n) } }
+        })
+        choiceButton(inner, R.string.dlset_max_mobile, { DlPrefs.maxMobile(this).toString() }, {
+            (1..DlPrefs.MAX_ALLOWED).map { n -> n.toString() to { DlPrefs.setMaxMobile(this, n) } }
+        })
+        choiceButton(inner, R.string.dlset_limit, {
+            val k = DlPrefs.limitKbps(this)
+            if (k <= 0) getString(R.string.dlset_unlimited) else DlPrefs.limitLabel(k)
+        }, {
+            listOf(0, 256, 512, 1024, 2048, 5120, 10240).map { k ->
+                (if (k == 0) getString(R.string.dlset_unlimited) else DlPrefs.limitLabel(k)) to { DlPrefs.setLimitKbps(this, k) }
+            }
+        })
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.dlset_limit_hint); textSize = 12.5f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (4 * dp).toInt(), 0, (2 * dp).toInt())
+        })
+        switchLine(inner, "dl_allow_mobile", true, R.string.dlset_mobile, R.string.dlset_mobile_hint)
+        return card
+    }
+
+    /** Settings > Topics: the keywords that group downloads into topic folders. The user can edit all of them. */
+    private fun buildTopicsCard(col: LinearLayout): View {
+        val dp = resources.displayMetrics.density
+        val (card, inner) = newOptionsCard(col)
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.topics_intro); textSize = 13f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (6 * dp).toInt(), 0, (6 * dp).toInt())
+        })
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        inner.addView(box)
+        fun outlined(label: String) = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { isAllCaps = false; text = label }
+        lateinit var refresh: () -> Unit
+        fun edit(index: Int) {
+            val rules = OrganizeStore.rules(this).toMutableList()
+            val cur = rules.getOrNull(index)
+            val nameF = EditText(this).apply {
+                hint = getString(R.string.topic_name_hint); setSingleLine(); setText(cur?.name ?: "")
+                setTextColor(android.graphics.Color.WHITE); setHintTextColor(0x99FFFFFF.toInt())
+            }
+            val kwF = EditText(this).apply {
+                hint = getString(R.string.topic_keywords_hint); setText(cur?.keywords?.joinToString(", ") ?: "")
+                setTextColor(android.graphics.Color.WHITE); setHintTextColor(0x99FFFFFF.toInt())
+            }
+            val parts = GlassDialog.build(this, getString(if (cur == null) R.string.topic_add else R.string.topic_edit), null,
+                getString(android.R.string.ok), {
+                    val n = nameF.text.toString().trim()
+                    val k = kwF.text.toString().split(',', '\u060C', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (n.isNotEmpty() && k.isNotEmpty()) {
+                        if (cur == null) rules.add(TopicRule(n, k)) else rules[index] = TopicRule(n, k)
+                        OrganizeStore.saveRules(this, rules); refresh(); refreshLibraries()
+                    }
+                }, getString(android.R.string.cancel), null, positiveIcon = R.drawable.ic_check)
+            parts.body.addView(nameF, LinearLayout.LayoutParams(-1, -2))
+            parts.body.addView(kwF, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (6 * dp).toInt() })
+            if (cur != null) parts.body.addView(GlassDialog.button(this, getString(R.string.lib_delete_forever), false, R.drawable.ic_close) {
+                rules.removeAt(index); OrganizeStore.saveRules(this, rules); refresh(); refreshLibraries(); parts.dialog.dismiss()
+            }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = (10 * dp).toInt() })
+            parts.dialog.show()
+        }
+        refresh = {
+            box.removeAllViews()
+            OrganizeStore.rules(this).forEachIndexed { i, r ->
+                box.addView(outlined(r.name + "  \u00b7  " + r.keywords.size).apply { setOnClickListener { edit(i) } },
+                    LinearLayout.LayoutParams(-1, -2).apply { topMargin = (4 * dp).toInt() })
+            }
+        }
+        refresh()
+        inner.addView(outlined(getString(R.string.topic_add)).apply { setOnClickListener { edit(-1) } },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = (10 * dp).toInt() })
+        inner.addView(outlined(getString(R.string.topics_reset)).apply {
+            setOnClickListener { OrganizeStore.resetRules(this@MainActivity); refresh(); refreshLibraries() }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (4 * dp).toInt() })
+        return card
+    }
+
+    /** Settings > Protected vault: opens after the app lock. Needs the app lock to be on (it sets a PIN here if it is off). */
+    private fun buildVaultCard(col: LinearLayout): View {
+        val dp = resources.displayMetrics.density
+        val (card, inner) = newOptionsCard(col)
+        inner.addView(TextView(this).apply {
+            text = getString(R.string.vault_intro); textSize = 13f
+            setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, (6 * dp).toInt(), 0, (8 * dp).toInt())
+        })
+        inner.addView(GlassDialog.button(this, getString(R.string.vault_open), true, R.drawable.ic_lock) {
+            if (!AppLock.enabled(this)) {
+                glassNeedLock()
+            } else {
+                AppLock.confirm(this) { startActivity(Intent(this, VaultActivity::class.java)) }
+            }
+        }, LinearLayout.LayoutParams(-2, -2))
+        return card
+    }
+
+    /** The vault needs a lock: offer to set a PIN (this turns the app lock on). */
+    private fun glassNeedLock() {
+        GlassDialog.build(this, getString(R.string.vault_need_lock_title), getString(R.string.vault_need_lock_msg),
+            getString(R.string.vault_set_pin), {
+                AppLock.setPinDialog(this) {
+                    AppLock.enable(this, "pin"); AppLock.unlocked = true
+                    toast(getString(R.string.lock_on_msg))
+                    startActivity(Intent(this, VaultActivity::class.java))
+                }
+            }, getString(android.R.string.cancel), null, positiveIcon = R.drawable.ic_lock).dialog.show()
+    }
+
+    /** Settings > Speed: the opt-in fast YouTube mode. */
+    private fun buildSpeedCard(col: LinearLayout): View {
+        val (card, inner) = newOptionsCard(col)
+        switchLine(inner, "fast_yt", false, R.string.fast_title, R.string.fast_hint)
+        inner.addView(com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.speedtest_btn); isAllCaps = false
+            setOnClickListener {
+                val u = urlInput.text.toString().trim()
+                if (!u.startsWith("http")) { toast(getString(R.string.speedtest_need_link)); return@setOnClickListener }
+                isEnabled = false
+                toast(getString(R.string.speedtest_running))
+                lifecycleScope.launch {
+                    val report = withContext(Dispatchers.IO) { SpeedTest.run(this@MainActivity, u) }
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("VidGrab speed report", report))
+                    isEnabled = true
+                    val parts = GlassDialog.build(this@MainActivity, getString(R.string.speedtest_btn), null,
+                        getString(android.R.string.ok), null, null, null, positiveIcon = R.drawable.ic_check)
+                    val tv = TextView(this@MainActivity).apply {
+                        text = getString(R.string.speedtest_done) + "\n\n" + report.take(1500)
+                        textSize = 14f; setTextColor(0xFFD9CDBF.toInt())
+                    }
+                    val sv = android.widget.ScrollView(this@MainActivity).apply { addView(tv) }
+                    parts.body.addView(sv, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.5f).toInt()))
+                    parts.dialog.show()
+                }
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (10 * resources.displayMetrics.density).toInt() })
+        return card
+    }
+
+    /** Settings > Notifications: one switch each for progress, complete and update prompt. */
+    private fun buildNotificationsCard(col: LinearLayout): View {
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val card = com.google.android.material.card.MaterialCardView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(6), 0, px(6)) }
+            radius = 26 * dp
+            visibility = View.GONE
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(px(18), px(10), px(18), px(14))
+        }
+        fun row(key: String, title: Int, hint: Int) {
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, px(10), 0, px(10))
+            }
+            val tx = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            tx.addView(TextView(this).apply {
+                text = getString(title); textSize = 17f; paint.isFakeBoldText = true
+                setTextColor(Ui.primaryText(this@MainActivity))
+            })
+            tx.addView(TextView(this).apply {
+                text = getString(hint); textSize = 13f
+                setTextColor(Ui.secondaryText(this@MainActivity)); setPadding(0, px(2), 0, 0)
+            })
+            line.addView(tx, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = px(12) })
+            line.addView(androidx.appcompat.widget.SwitchCompat(this).apply {
+                isChecked = Notifs.enabled(this@MainActivity, key)
+                setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply() }
+            })
+            inner.addView(line)
+        }
+        row(Notifs.KEY_PROGRESS, R.string.notif_progress, R.string.notif_progress_hint)
+        row(Notifs.KEY_DONE, R.string.notif_done, R.string.notif_done_hint)
+        row(Notifs.KEY_UPDATE, R.string.notif_update, R.string.notif_update_hint)
+        inner.addView(com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.notif_system)
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName))
+                } catch (_: Exception) {}
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(8) })
+        card.addView(inner)
+        col.addView(card)
+        return card
+    }
+
+    /** Share the installed APK (this phone's build) through the Android share sheet. */
+    private fun shareApp() {
+        toast(getString(R.string.share_app_preparing))
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                try {
+                    val src = java.io.File(applicationInfo.sourceDir)
+                    val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
+                    val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
+                    val out = java.io.File(dir, "VidGrab-" + ver.replace(Regex("[^A-Za-z0-9._-]"), "") + ".apk")
+                    if (!out.exists() || out.length() != src.length()) src.copyTo(out, overwrite = true)
+                    androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.updates", out)
+                } catch (_: Exception) { null }
+            }
+            if (uri == null) { toast(getString(R.string.share_app_fail)); return@launch }
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("VidGrab", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try { startActivity(Intent.createChooser(send, getString(R.string.share_app))) }
+            catch (_: Exception) { toast(getString(R.string.share_app_fail)) }
+        }
+    }
+
+    private fun setupSettingsMenu() {
+        val scroll = findViewById<android.widget.ScrollView>(R.id.pageSettings)
+        val col = scroll.getChildAt(0) as LinearLayout
+        if (col.childCount < 9) return
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        settingsTitleViews = listOf(col.getChildAt(0), col.getChildAt(1))
+        val cards = (2..8).map { col.getChildAt(it) } + buildNotificationsCard(col) +
+            buildSubtitlesCard(col) + buildSpeedCard(col) + buildAppLockCard(col) +
+            buildDownloadsCard(col) + buildTopicsCard(col) + buildVaultCard(col)
+        cards.forEach { it.visibility = View.GONE }
+        // index in the page, title, icon, tile; an action row runs the action instead of opening a sub-page
+        class Row(val card: Int, val title: Int, val icon: Int, val tile: Int, val action: (() -> Unit)? = null)
+        val groups = listOf(
+            listOf(Row(-1, R.string.share_app, R.drawable.ic_share, R.drawable.tile_green) { shareApp() },
+                Row(6, R.string.help_title, R.drawable.ic_compass, R.drawable.tile_orange),
+                Row(-1, R.string.dict_title, R.drawable.ic_search, R.drawable.tile_teal) { DictUi.show(this) },
+                Row(7, R.string.more_title, R.drawable.ic_bolt, R.drawable.tile_blue),
+                Row(8, R.string.support_title, R.drawable.ic_heart, R.drawable.tile_pink)),
+            listOf(Row(2, R.string.theme, R.drawable.ic_palette, R.drawable.tile_pink),
+                Row(3, R.string.language, R.drawable.ic_globe, R.drawable.tile_purple)),
+            listOf(Row(4, R.string.autopaste_title, R.drawable.ic_clip, R.drawable.tile_teal),
+                Row(5, R.string.player_title, R.drawable.ic_play, R.drawable.tile_orange),
+                Row(9, R.string.notif_title, R.drawable.ic_bell, R.drawable.tile_blue),
+                Row(10, R.string.subs_title, R.drawable.ic_file, R.drawable.tile_teal),
+                Row(11, R.string.speed_title, R.drawable.ic_bolt, R.drawable.tile_yellow),
+                Row(12, R.string.lock_title, R.drawable.ic_lock, R.drawable.tile_green)),
+            listOf(Row(13, R.string.dlset_title, R.drawable.ic_download, R.drawable.tile_blue),
+                Row(15, R.string.vault_title, R.drawable.ic_shield, R.drawable.tile_orange),
+                Row(-1, R.string.wa_title, R.drawable.ic_inbox, R.drawable.tile_green) {
+                    startActivity(Intent(this, StatusActivity::class.java))
+                },
+                Row(14, R.string.topic_words_title, R.drawable.ic_compass, R.drawable.tile_purple)))
+        val menu = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rtl = resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        // back header, shown only inside a sub-page
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(px(4), px(4), px(4), px(4))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_back); setColorFilter(Ui.primaryText(context))
+                contentDescription = getString(android.R.string.cancel)
+                setPadding(px(10), px(10), px(10), px(10))
+                setOnClickListener { closeSettingsSub() }
+            }, LinearLayout.LayoutParams(px(48), px(48)))
+        }
+        val headerTitle = TextView(this).apply {
+            textSize = 22f; paint.isFakeBoldText = true; setTextColor(Ui.primaryText(this@MainActivity))
+        }
+        header.addView(headerTitle)
+        settingsHeader = header
+        for (g in groups) {
+            val card = com.google.android.material.card.MaterialCardView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, px(6), 0, px(6)) }
+                radius = 26 * dp
+            }
+            val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            g.forEachIndexed { i, r ->
+                val line = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    isClickable = true; isFocusable = true
+                    setPadding(px(16), px(14), px(16), px(14))
+                    val out = android.util.TypedValue()
+                    context.theme.resolveAttribute(android.R.attr.selectableItemBackground, out, true)
+                    foreground = getDrawable(out.resourceId)
+                    setOnClickListener {
+                        r.action?.let { run -> run(); return@setOnClickListener }
+                        val target = cards[r.card - 2]
+                        settingsMenu?.visibility = View.GONE
+                        settingsTitleViews.forEach { it.visibility = View.GONE }
+                        headerTitle.text = getString(r.title)
+                        header.visibility = View.VISIBLE
+                        target.visibility = View.VISIBLE
+                        settingsSub = target
+                        scroll.scrollTo(0, 0)
+                    }
+                }
+                val tile = FrameLayout(this).apply { setBackgroundResource(r.tile) }
+                tile.addView(ImageView(this).apply {
+                    setImageResource(r.icon); setColorFilter(0xFF2A1F14.toInt())
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, FrameLayout.LayoutParams(px(22), px(22), android.view.Gravity.CENTER))
+                line.addView(tile, LinearLayout.LayoutParams(px(42), px(42)))
+                line.addView(TextView(this).apply {
+                    text = getString(r.title); textSize = 17f; paint.isFakeBoldText = true
+                    setTextColor(Ui.primaryText(this@MainActivity))
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = px(14) })
+                line.addView(ImageView(this).apply {
+                    setImageResource(R.drawable.ic_back); setColorFilter(Ui.secondaryText(this@MainActivity))
+                    rotation = if (rtl) 0f else 180f
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(px(20), px(20)))
+                inner.addView(line)
+                if (i < g.size - 1) inner.addView(View(this).apply { setBackgroundColor(0x22FFFFFF) },
+                    LinearLayout.LayoutParams(-1, 1).apply { marginStart = px(72) })
+            }
+            card.addView(inner)
+            menu.addView(card)
+        }
+        settingsMenu = menu
+        col.addView(header, 2)
+        col.addView(menu, 3)
+    }
+
+    /** Empty-home look: big round download button and tagline.
+     *  Hidden as soon as something is typed or pasted, so it never pushes the quality list down. */
+    private fun buildHomeHero() {
+        val til = findViewById<View>(R.id.urlLayout) ?: return
+        var cur: View = til
+        while (cur.parent is View && (cur.parent as View).parent !is android.widget.ScrollView) cur = cur.parent as View
+        val col = cur.parent as? LinearLayout ?: return
+        if ((col.parent as? View) == null) return
+        val dp = resources.displayMetrics.density
+        fun px(n: Int) = (n * dp).toInt()
+        val block = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER_HORIZONTAL }
+
+        val hero = FrameLayout(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFFE9D3AB.toInt(), 0xFFC49A70.toInt(), 0xFFA9805C.toInt())).apply { shape = GradientDrawable.OVAL }
+            elevation = 14 * dp
+            isClickable = true; isFocusable = true
+            contentDescription = getString(R.string.download)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_download); setColorFilter(0xFF2A1F14.toInt())
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, FrameLayout.LayoutParams(px(72), px(72), android.view.Gravity.CENTER))
+            setOnClickListener {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim()
+                if (!t.isNullOrEmpty() && (t.startsWith("http://") || t.startsWith("https://"))) {
+                    urlInput.setText(t)
+                    fetchInfo()
+                } else {
+                    urlInput.requestFocus()
+                    (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                        .showSoftInput(urlInput, 0)
+                }
+            }
+            animate().scaleX(1.04f).scaleY(1.04f).setDuration(1400).withEndAction(object : Runnable {
+                var up = false
+                override fun run() {
+                    animate().scaleX(if (up) 1.04f else 1f).scaleY(if (up) 1.04f else 1f).setDuration(1400).withEndAction(this).start()
+                    up = !up
+                }
+            }).start()
+        }
+        block.addView(hero, LinearLayout.LayoutParams(px(168), px(168)).apply { topMargin = px(22) })
+        block.addView(TextView(this).apply {
+            text = getString(R.string.home_tagline); textSize = 17f; paint.isFakeBoldText = true
+            gravity = android.view.Gravity.CENTER; setTextColor(Ui.secondaryText(this@MainActivity))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = px(18); bottomMargin = px(16) })
+
+        col.addView(block, minOf(1, col.childCount))
+        // Browse lives on the Download page now (it is no longer a bottom tab).
+        val browseBtn = com.google.android.material.button.MaterialButton(
+            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.tab_browse)
+            setIconResource(R.drawable.ic_compass)
+            iconTint = android.content.res.ColorStateList.valueOf(Ui.primaryText(this@MainActivity))
+            setTextColor(Ui.primaryText(this@MainActivity))
+            cornerRadius = (26 * dp).toInt()
+            setOnClickListener { showOnly(this@MainActivity.findViewById<View>(R.id.pageBrowse)) }
+        }
+        col.addView(browseBtn, minOf(2, col.childCount), LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = px(12); bottomMargin = px(4)
+        })
+        urlInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(e: android.text.Editable?) {
+                block.visibility = if (e.isNullOrBlank()) View.VISIBLE else View.GONE
+            }
+            override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+            override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+        })
+    }
+
+    /** Paste bar in the glass style: pill shape, link icon at the start, paste-from-clipboard icon at the end. */
+    private fun styleUrlBar() {
+        val til = findViewById<com.google.android.material.textfield.TextInputLayout>(R.id.urlLayout) ?: return
+        val dp = resources.displayMetrics.density
+        til.setBoxCornerRadii(28 * dp, 28 * dp, 28 * dp, 28 * dp)
+        til.boxBackgroundColor = 0x1FFFFFFF
+        til.setBoxStrokeColor(0x55FFFFFF)
+        til.setStartIconDrawable(R.drawable.ic_link)
+        til.endIconMode = com.google.android.material.textfield.TextInputLayout.END_ICON_CUSTOM
+        til.setEndIconDrawable(R.drawable.ic_clip)
+        til.setEndIconOnClickListener {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            if (!t.isNullOrEmpty()) urlInput.setText(t)
+        }
+    }
+
+    private fun setupSettings() {
+        when (prefs.getString("theme", "dark")) {
+            "light" -> findViewById<RadioButton>(R.id.themeLight).isChecked = true
+            "glass" -> findViewById<RadioButton>(R.id.themeGlass).isChecked = true
+            "custom", "photo" -> findViewById<RadioGroup>(R.id.themeGroup).clearCheck()
+            else -> findViewById<RadioButton>(R.id.themeDark).isChecked = true
+        }
+        findViewById<View>(R.id.accentPickBtn).setOnClickListener { showColorPicker() }
+        findViewById<View>(R.id.bgPickBtn).setOnClickListener { pickBg.launch("image/*") }
+        findViewById<View>(R.id.iconPickBtn).setOnClickListener { showIconPicker() }
+        val isArabic = resources.configuration.locales[0]?.language == "ar"
+        findViewById<RadioButton>(if (isArabic) R.id.langAr else R.id.langEn).isChecked = true
+
+        findViewById<android.widget.CompoundButton>(R.id.autoPasteSwitch).apply {
+            isChecked = autoPasteEnabled()
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autopaste", on).apply() }
+        }
+        findViewById<android.widget.CompoundButton>(R.id.autoplaySwitch).apply {
+            isChecked = prefs.getBoolean("autoplay_next", true)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoplay_next", on).apply() }
+        }
+        findViewById<android.widget.CompoundButton>(R.id.loopSwitch).apply {
+            isChecked = prefs.getBoolean("loop_video", false)
+            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("loop_video", on).apply() }
+        }
+        // Theme choice by tap, not by "checked changed": when the screen is recreated Android restores the
+        // old radio state and that used to fire the listener and silently put the theme back to Dark,
+        // which made the color wheel and photo background look like they did nothing.
+        val themeGroup = findViewById<RadioGroup>(R.id.themeGroup)
+        themeGroup.isSaveEnabled = false
+        for ((rid, name) in listOf(R.id.themeLight to "light", R.id.themeDark to "dark", R.id.themeGlass to "glass")) {
+            findViewById<RadioButton>(rid).apply {
+                isSaveEnabled = false
+                setOnClickListener {
+                    if (name != prefs.getString("theme", "dark")) {
+                        prefs.edit().putString("theme", name).apply()
+                        recreate()
+                    }
+                }
+            }
+        }
+        findViewById<RadioGroup>(R.id.langGroup).setOnCheckedChangeListener { _, id ->
+            val tag = if (id == R.id.langAr) "ar" else "en"
+            val current = resources.configuration.locales[0]?.language ?: "en"
+            if (tag != current) {
+                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
+            }
+        }
+    }
+
+    /** After a search result is tapped, hide the other results so the options and Download are in view. */
+    private fun collapseResults(keep: View) {
+        val box = findViewById<android.widget.LinearLayout>(R.id.searchResults)
+        for (i in 0 until box.childCount) {
+            val c = box.getChildAt(i)
+            if (c !== keep) c.visibility = View.GONE
+        }
+        val status = findViewById<TextView>(R.id.searchStatus)
+        status.text = getString(R.string.search_show_all)
+        status.setOnClickListener {
+            for (i in 0 until box.childCount) box.getChildAt(i).visibility = View.VISIBLE
+            status.text = ""
+            status.setOnClickListener(null)
+        }
+    }
+
+    // ------------------------------------------------------------- playlists
+
+    private var playlistUrl: String? = null
+    private var playlistPicked: List<String>? = null
+
+    /** A pure YouTube playlist link (youtube.com/playlist?list=...). A watch link with &list= is treated as one video. */
+    private fun isPlaylistUrl(u: String): Boolean {
+        val uri = Uri.parse(u)
+        val host = (uri.host ?: return false).lowercase()
+        val yt = host == "youtube.com" || host.endsWith(".youtube.com")
+        return yt && (uri.path ?: "").startsWith("/playlist") &&
+            !uri.getQueryParameter("list").isNullOrEmpty()
+    }
+
+    private fun loadPlaylist(url: String) {
+        infoText.text = getString(R.string.playlist_loading)
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try { Result.success(Search.playlist(this@MainActivity, url)) }
+                catch (e: Exception) { Result.failure(e) }
+            }
+            res.onFailure {
+                infoText.text = getString(R.string.playlist_failed, (it.message ?: "").take(200))
+            }
+            res.onSuccess { hits ->
+                if (hits.isEmpty()) {
+                    infoText.text = getString(R.string.playlist_empty)
+                } else {
+                    showPlaylistPicker(url, hits)
+                }
+            }
+        }
+    }
+
+    private fun showPlaylistPicker(url: String, hits: List<SearchHit>) {
+        infoText.text = getString(R.string.playlist_found, hits.size)
+        val labels = hits.mapIndexed<SearchHit, CharSequence> { i, h ->
+            val d = Search.formatDuration(h.durationSec)
+            "${i + 1}. ${h.title}" + if (d.isEmpty()) "" else "  ($d)"
+        }.toTypedArray()
+        val dp = resources.displayMetrics.density
+        val checked = BooleanArray(hits.size)
+        val parts = GlassDialog.build(this, getString(R.string.playlist_found, hits.size), null,
+            null, null, getString(R.string.playlist_cancel), null)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rows = hits.indices.map { i ->
+            QualityPicker.glassRow(this, R.drawable.ic_play, labels[i].toString(), null, titleView = {
+                it.textSize = 14f; it.maxLines = 2; it.ellipsize = android.text.TextUtils.TruncateAt.END
+            }).also { r ->
+                QualityPicker.setRowStyle(this, r, false)
+                r.setOnClickListener { checked[i] = !checked[i]; QualityPicker.setRowStyle(this, r, checked[i]) }
+                col.addView(r)
+            }
+        }
+        val sv = android.widget.ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(col) }
+        parts.body.addView(sv, LinearLayout.LayoutParams(-1, (resources.displayMetrics.heightPixels * 0.45f).toInt()))
+        val all = GlassDialog.button(this, getString(R.string.playlist_select_all), false, R.drawable.ic_check) {
+            val on = checked.any { !it }
+            for (i in hits.indices) { checked[i] = on; QualityPicker.setRowStyle(this, rows[i], on) }
+        }
+        val go = GlassDialog.button(this, getString(R.string.playlist_download_selected), true, R.drawable.ic_download) {
+            val chosen = hits.indices.filter { checked[it] }.map { hits[it].url }
+            if (chosen.isEmpty()) {
+                toast(getString(R.string.playlist_none_selected))
+            } else {
+                playlistUrl = url
+                playlistPicked = chosen
+                infoText.text = getString(R.string.playlist_selected, chosen.size, hits.size)
+                parts.dialog.dismiss()
+            }
+        }
+        parts.body.addView(all, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (10 * dp).toInt() })
+        parts.body.addView(go, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
+        parts.dialog.show()
+    }
+
+    // ------------------------------------------------------------- help
+
+    private fun copyText(t: String) {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("VidGrab", t))
+        toast(getString(R.string.support_copied, t))
+    }
+
+    /** Copies the IPA, then opens the InstaPay payment link, or the InstaPay app (or its Play page). */
+    private fun supportInstaPay() {
+        if (INSTAPAY_IPA.isNotEmpty()) copyText(INSTAPAY_IPA)
+        if (INSTAPAY_LINK.isNotEmpty()) {
+            openLink(INSTAPAY_LINK)
+            return
+        }
+        val launch = packageManager.getLaunchIntentForPackage(INSTAPAY_PACKAGE)
+        if (launch != null) {
+            try { startActivity(launch) } catch (_: Exception) { toast(getString(R.string.link_open_failed)) }
+        } else {
+            openLink("https://play.google.com/store/apps/details?id=$INSTAPAY_PACKAGE")
+        }
+    }
+
+    /** Copies the wallet number, then offers: open the provider app, dial its USSD menu, or just keep the copy. */
+    private fun supportWallet() {
+        copyText(WALLET_NUMBER)
+        val items = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        items += getString(R.string.support_wallet_app)
+        actions += {
+            val launch = packageManager.getLaunchIntentForPackage(WALLET_APP_PACKAGE)
+            if (launch != null) {
+                try { startActivity(launch) } catch (_: Exception) { toast(getString(R.string.link_open_failed)) }
+            } else {
+                openLink("https://play.google.com/store/apps/details?id=$WALLET_APP_PACKAGE")
+            }
+        }
+        if (WALLET_USSD.isNotEmpty()) {
+            items += getString(R.string.support_wallet_dial, WALLET_USSD)
+            actions += {
+                try {
+                    startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(WALLET_USSD))))
+                } catch (_: Exception) { toast(getString(R.string.link_open_failed)) }
+            }
+        }
+        GlassMenu.show(this, getString(R.string.support_wallet_title, WALLET_PROVIDER, WALLET_NUMBER),
+            items.mapIndexed { i, label -> GlassMenu.Entry(R.drawable.ic_heart, label) { actions[i]() } })
+    }
+
+    /** Opens the link straight in the given app when it is installed, otherwise in the browser. */
+    private fun openInApp(url: String, vararg packages: String) {
+        for (pkg in packages) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(pkg))
+                return
+            } catch (_: Exception) {
+            }
+        }
+        openLink(url)
+    }
+
+    private fun openLink(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            toast(getString(R.string.link_open_failed))
+        }
+    }
+
+    /** Help / FAQ in the glass look: each block of the help text becomes a card with a gold heading. */
+    private fun showHelp() {
+        val dp = resources.displayMetrics.density
+        val parts = GlassDialog.build(this, getString(R.string.help_title), null,
+            getString(R.string.help_close), null, null, null, badge = R.drawable.ic_compass, positiveIcon = R.drawable.ic_check)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (block in getString(R.string.help_body).split("\n\n")) {
+            val head = block.substringBefore('\n').trim()
+            val text = block.substringAfter('\n', "").trim()
+            if (head.isEmpty()) continue
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = 16 * dp; setColor(0x1AFFFFFF); setStroke((1 * dp).toInt().coerceAtLeast(1), 0x33FFFFFF)
+                }
+            }
+            card.addView(TextView(this).apply {
+                this.text = head; textSize = 13.5f; paint.isFakeBoldText = true; letterSpacing = 0.04f
+                setTextColor(0xFFE3C99F.toInt())
+            })
+            if (text.isNotEmpty()) card.addView(TextView(this).apply {
+                this.text = text; textSize = 14f; setTextColor(0xFFD9CDBF.toInt()); setLineSpacing(0f, 1.12f)
+                setPadding(0, (5 * dp).toInt(), 0, 0)
+            })
+            col.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (8 * dp).toInt() })
+        }
+        val sv = object : android.widget.ScrollView(this) {
+            override fun onMeasure(w: Int, h: Int) {
+                super.onMeasure(w, View.MeasureSpec.makeMeasureSpec((resources.displayMetrics.heightPixels * 0.62f).toInt(), View.MeasureSpec.AT_MOST))
+            }
+        }
+        sv.isVerticalScrollBarEnabled = false
+        sv.addView(col)
+        parts.body.addView(sv, LinearLayout.LayoutParams(-1, -2))
+        parts.dialog.show()
+    }
+
+    private fun showWelcome() {
+        GlassDialog.build(this, getString(R.string.welcome_title), getString(R.string.welcome_body),
+            getString(R.string.welcome_open_help), {
+                navBar.select(5)   // Settings tab, where the Help card lives
+                showHelp()
+            }, getString(R.string.welcome_close), null, badge = R.drawable.ic_bolt, positiveIcon = R.drawable.ic_check).dialog.show()
+    }
+
+    // ------------------------------------------------------------- download
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
+                urlRegex.find(text)?.let { urlInput.setText(it.value) }
+            }
+        }
+    }
+
+    private fun currentUrl(): String? =
+        urlRegex.find(urlInput.text.toString())?.value.also {
+            if (it == null) toast(getString(R.string.url_hint))
+        }
+
+    private fun fetchInfo() {
+        val url = currentUrl() ?: return
+        directUrl = null
+        playlistUrl = null
+        playlistPicked = null
+        applySizes(null, 0)
+        subInfo = null; subSel = null; refreshSubRow()
+        if (isPlaylistUrl(url)) {
+            loadPlaylist(url)
+            return
+        }
+        infoText.text = getString(R.string.fetching)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                Engine.ensureInit(this@MainActivity)
+                if (!Engine.ready) return@withContext "Engine failed to start: ${Engine.error}"
+                try {
+                    // Read the link once and keep yt-dlp's JSON: the sizes, the subtitle list and the download all use it.
+                    fun readInfo(fast: Boolean): String {
+                        val req = YoutubeDLRequest(url)
+                        Engine.jsRuntimeOption(this@MainActivity)?.let { req.addOption(it.first, it.second) }
+                        if (fast) req.addOption(Engine.FAST_CLIENT_OPTION.first, Engine.FAST_CLIENT_OPTION.second)
+                        req.addOption("--no-playlist")
+                        req.addOption("--dump-json")
+                        return YoutubeDL.getInstance().execute(req, null, null).out
+                    }
+                    val fast = Engine.fastModeEnabled(this@MainActivity)
+                    val raw = try { readInfo(fast) } catch (e: Exception) { if (fast) readInfo(false) else throw e }
+                    val line = raw.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("{") }
+                        ?: throw IllegalStateException("No video information")
+                    val json = org.json.JSONObject(line)
+                    InfoCache.save(this@MainActivity, url, line)
+                    val dur = json.optDouble("duration", 0.0).let { if (it.isNaN()) 0L else it.toLong() }
+                    val mins = if (dur > 0) " - ${dur / 60} min" else ""
+                    val arr = json.optJSONArray("formats")
+                    val fmts = (0 until (arr?.length() ?: 0)).mapNotNull { arr?.optJSONObject(it) }.map { SizeEstimate.fromJson(it) }
+                    val subs = try { Subs.parse(json) } catch (_: Exception) { null }
+                    runOnUiThread { applySizes(fmts, dur); onSubInfo(subs) }
+                    "${json.optString("title", "")}$mins"
+                } catch (e: Exception) {
+                    // yt-dlp has no extractor: maybe a plain direct file link.
+                    val direct = DirectFetch.probe(url)
+                    if (direct != null) {
+                        directUrl = url
+                        val sizeText = if (direct.size > 0) {
+                            "%.1f MB".format(direct.size / 1e6)
+                        } else {
+                            getString(R.string.size_unknown)
+                        }
+                        return@withContext getString(
+                            R.string.direct_file, direct.filename, sizeText)
+                    }
+                    "Could not read this link: ${e.message}"
+                }
+            }
+            infoText.text = result
+        }
+    }
+
+    /** Put an estimated size next to each quality (null formats = clear). */
+    fun applySizes(fmts: List<Fmt>?, durationSec: Long) {
+        QUALITIES.forEachIndexed { i, q ->
+            val maxH = Regex("height<=(\\d+)").find(q.format)?.groupValues?.get(1)?.toInt()
+            qualityRows.getOrNull(i)?.setSize(if (fmts == null) null else {
+                val est = SizeEstimate.estimate(fmts, maxH, q.audioOnly, durationSec)
+                if (est != null) SizeEstimate.format(est) else getString(R.string.size_unknown_q)
+            })
+        }
+    }
+
+    private fun selectQuality(i: Int) {
+        selectedQuality = i
+        qualityRows.forEachIndexed { k, r -> r.setSelected(k == i) }
+        refreshSubRow()
+    }
+
+    // ---------------------------------------------------------- auto-paste
+
+    private fun autoPasteEnabled() = prefs.getBoolean("autopaste", true)
+
+    /** Android 10+ lets only the focused foreground app read the clipboard,
+     *  so this runs when the window gains focus. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !autoPasteEnabled()) return
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val text = try {
+            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (_: Exception) { null }
+        val url = ClipLink.pick(text, urlInput.text.toString(), prefs.getString("last_pasted", null))
+            ?: return
+        prefs.edit().putString("last_pasted", url).apply()
+        urlInput.setText(url)
+        directUrl = null
+        toast(getString(R.string.pasted_toast))
+    }
+
+    private fun startDownload() {
+        val url = currentUrl() ?: return
+        val quality = QUALITIES[selectedQuality.coerceIn(0, QUALITIES.size - 1)]
+        val picked = playlistPicked
+        if (isPlaylistUrl(url) && (picked == null || playlistUrl != url)) {
+            fetchInfo()   // playlist link: list the videos first so the user can choose
+            return
+        }
+        val urls: Array<String> =
+            if (picked != null && playlistUrl == url) picked.toTypedArray() else arrayOf(url)
+        val sub = subSel.takeIf { urls.size == 1 && picked == null && !quality.audioOnly && directUrl != url }
+        startDownloadFor(urls, quality, directUrl == url, sub)
+        statusText.text = getString(R.string.download_starting)
+    }
+
+    private fun startDownloadFor(urls: Array<String>, quality: Quality, direct: Boolean, sub: SubSel? = null) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        startService(
+            Intent(this, DownloadService::class.java)
+                .putExtra(DownloadService.EXTRA_URL, urls[0])
+                .putExtra(DownloadService.EXTRA_URLS, urls)
+                .putExtra(DownloadService.EXTRA_FORMAT, quality.format)
+                .putExtra(DownloadService.EXTRA_AUDIO_ONLY, quality.audioOnly)
+                .putExtra(DownloadService.EXTRA_AUDIO_FORMAT, quality.audioFormat)
+                .putExtra(DownloadService.EXTRA_DIRECT, direct)
+                .apply {
+                    if (sub != null) {
+                        putExtra(DownloadService.EXTRA_SUB_KIND, sub.kind.name)
+                        putExtra(DownloadService.EXTRA_SUB_LANG, sub.lang)
+                        putExtra(DownloadService.EXTRA_SUB_SAVE, prefs.getInt("sub_save", 2))
+                    }
+                }
+        )
+    }
+
+    private fun qualityLabel(q: Quality): String = when (q.label) {
+        "Best quality" -> getString(R.string.q_best_quality)
+        "Audio MP3" -> getString(R.string.q_audio_mp3)
+        "Audio M4A" -> getString(R.string.q_audio_m4a)
+        else -> q.label
+    }
+
+    /** From the YouTube tab: pick a quality (video sizes and both audio formats), then download. */
+    private fun showDownloadPicker(url: String) {
+        QualityPicker.show(this, url, prefs) { q, sub ->
+            startDownloadFor(arrayOf(url), q, false, sub)
+            toast(getString(R.string.download_starting))
+        }
+    }
+
+    /** First open: explain the sign-in, then load YouTube Home. */
+    private fun openYoutubeTab() {
+        val yt = youtube ?: return
+        if (prefs.getBoolean("yt_notice_shown", false)) {
+            yt.ensureLoaded()
+            return
+        }
+        GlassDialog.build(this, getString(R.string.yt_notice_title), getString(R.string.yt_notice_body),
+            getString(R.string.yt_notice_ok), {
+                prefs.edit().putBoolean("yt_notice_shown", true).apply()
+                yt.ensureLoaded()
+            }, getString(R.string.playlist_cancel), null, positiveIcon = R.drawable.ic_check).dialog.show()
+    }
+
+    private fun refreshEngineVersion() {
+        lifecycleScope.launch {
+            val v = withContext(Dispatchers.IO) {
+                Engine.ensureInit(this@MainActivity)
+                if (Engine.ready) Engine.version(this@MainActivity) else "not started"
+            }
+            findViewById<Button>(R.id.updateEngineButton).text =
+                getString(R.string.update_engine) + " (yt-dlp $v)"
+        }
+    }
+
+    private fun updateEngine() {
+        toast(getString(R.string.download_starting))
+        lifecycleScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                Engine.ensureInit(this@MainActivity)
+                if (!Engine.ready) return@withContext "Engine failed to start: ${Engine.error}"
+                try {
+                    Engine.update(applicationContext, nightly = false)
+                } catch (e: Exception) {
+                    "Update failed: ${e.message}"
+                }
+            }
+            toast(msg)
+            refreshEngineVersion()
+        }
+    }
+
+    private var lastErrorDialog: String? = null
+
+    private fun render(s: ProgressBus.State) {
+        progressBar.progress = s.percent.toInt()
+        progressRunning = s.running
+        progressCard?.let { card ->
+            if (s.running || s.error != null) card.visibility = View.VISIBLE
+            else if (s.done) {
+                card.visibility = View.VISIBLE
+                card.postDelayed({ if (!progressRunning) card.visibility = View.GONE }, 9000)
+            } else card.visibility = View.GONE
+        }
+        glowBar?.setTarget(if (s.done) 100f else s.percent)
+        val friendly = ProgressText.friendly(this, s)
+        if (statusText.text.toString() != friendly) {
+            statusText.alpha = 0.3f
+            statusText.text = friendly
+            statusText.animate().alpha(1f).setDuration(220).start()
+        }
+        glowBar?.setIndeterminate(s.running && s.phase in listOf(0, 2, 3, 4))
+        if (s.error != null) showErrorOnce(s.error)
+        library?.showActive(s)
+        if (s.done) refreshLibraries()
+    }
+
+    private fun showErrorOnce(err: String) {
+        if (err == lastErrorDialog) return
+        lastErrorDialog = err
+        GlassDialog.build(
+            this, getString(R.string.dl_failed_title), getString(R.string.dl_failed_msg),
+            getString(R.string.dl_copy_details), {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("VidGrab details", err))
+                toast(getString(R.string.dl_details_copied))
+            },
+            getString(R.string.dl_close), null,
+            badge = R.drawable.ic_close, positiveIcon = R.drawable.ic_file,
+        ).dialog.show()
+    }
+
+    // ----------------------------------------------------------------- send
+
+    private fun ensureDiscovery() {
+        if (nsd == null) {
+            nsd = Nsd(this).apply {
+                onDevicesChanged = { list ->
+                    devices = list.filter { it.deviceId != ownDeviceId() }
+                    runOnUiThread { renderDevices() }
+                }
+            }
+        }
+        try {
+            nsd?.startDiscovery()
+        } catch (e: Exception) {
+            // NSD unavailable (rare devices, restricted profiles, test
+            // harnesses): stay on the empty "no devices" state instead of
+            // crashing; the user can retry with the refresh action.
+            devices = emptyList()
+            runOnUiThread { renderDevices() }
+        }
+    }
+
+    private fun setupSendMode() {
+        sendModeGroup = findViewById(R.id.sendModeGroup)
+        sendHint = findViewById(R.id.sendHint)
+        sendMode = prefs.getString("send_mode", "nearby") ?: "nearby"
+        sendModeGroup.check(if (sendMode == "wifi") R.id.sendModeWifi else R.id.sendModeNearby)
+        tintSendMode()
+        applySendModeLabels()
+        sendModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            sendMode = if (checkedId == R.id.sendModeWifi) "wifi" else "nearby"
+            prefs.edit().putString("send_mode", sendMode).apply()
+            tintSendMode()
+            applySendModeLabels()
+            renderDevices()
+        }
+    }
+
+    /** Selected pill in the app's sand accent with dark text, not the
+     *  default violet Material tint. */
+    private fun tintSendMode() {
+        val sand = 0xFFD9BC90.toInt()
+        val ink = 0xFF2A1F14.toInt()
+        for (i in 0 until sendModeGroup.childCount) {
+            val b = sendModeGroup.getChildAt(i) as? com.google.android.material.button.MaterialButton
+                ?: continue
+            val on = b.isChecked
+            b.backgroundTintList =
+                android.content.res.ColorStateList.valueOf(if (on) sand else 0x00000000)
+            b.setTextColor(if (on) ink else Ui.secondaryText(this))
+        }
+    }
+
+    private fun applySendModeLabels() {
+        sendHint.text = getString(
+            if (sendMode == "nearby") R.string.send_hint_nearby else R.string.send_hint)
+        if (sendMode == "wifi") {
+            nearbySender?.stopDiscovery()
+            nearbyPeers = emptyList()
+        } else {
+            nsd?.stopDiscovery()
+            devices = emptyList()
+        }
+    }
+
+    /** Permissions the nearby transport needs on this Android version. */
+    private fun nearbyPermissions(): List<String> {
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31) {
+            perms += Manifest.permission.BLUETOOTH_SCAN
+            perms += Manifest.permission.BLUETOOTH_CONNECT
+            perms += Manifest.permission.BLUETOOTH_ADVERTISE
+        } else {
+            perms += Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        if (Build.VERSION.SDK_INT >= 33) perms += Manifest.permission.NEARBY_WIFI_DEVICES
+        return perms
+    }
+
+    private fun missingNearbyPermissions(): Array<String> =
+        nearbyPermissions().filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+
+    private fun refreshDevices() {
+        if (sendMode == "nearby") startNearbyDiscovery() else ensureDiscovery()
+        renderDevices()
+    }
+
+    private fun startNearbyDiscovery() {
+        if (!NearbyLink.available(this)) {
+            devicesHint.text = getString(R.string.nearby_unavailable)
+            return
+        }
+        val missing = missingNearbyPermissions()
+        if (missing.isNotEmpty()) {
+            pendingNearbyAction = { startNearbyDiscovery() }
+            onNearbyDenied = { devicesHint.text = getString(R.string.nearby_perm_needed) }
+            nearbyPermission.launch(missing)
+            return
+        }
+        if (nearbySender == null) {
+            nearbySender = NearbySender(this, "VidGrab-${ownDeviceId()}").apply {
+                onPeers = { list ->
+                    nearbyPeers = list.filter { it.deviceId != ownDeviceId() }
+                    runOnUiThread { renderDevices() }
+                }
+                confirmCode = { peerName, digits -> askNearbyCode(peerName, digits) }
+            }
+        }
+        nearbySender?.startDiscovery()
+        devicesHint.text = getString(R.string.nearby_searching)
+    }
+
+    private fun renderDevices() {
+        if (sendMode == "nearby") {
+            devicesHint.text = if (nearbyPeers.isEmpty()) {
+                getString(R.string.no_devices)
+            } else ""
+            val labels = nearbyPeers.map { it.name }
+            deviceList.adapter =
+                ArrayAdapter(this, android.R.layout.simple_list_item_single_choice, labels)
+            if (nearbyPeers.isNotEmpty()) deviceList.setItemChecked(0, true)
+            return
+        }
+        devicesHint.text = if (devices.isEmpty()) getString(R.string.no_devices) else ""
+        val labels = devices.map { "${it.serviceName}   (${it.host})" }
+        deviceList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_single_choice, labels)
+        if (devices.isNotEmpty()) deviceList.setItemChecked(0, true)
+    }
+
+    private fun pairAndSend() {
+        if (pickedUris.isEmpty()) {
+            filesLabel.text = getString(R.string.pick_first)
+            return
+        }
+        if (sendMode == "nearby") sendNearby() else sendSameWifi()
+    }
+
+    /** Nearby link: Bluetooth finds the phone, Wi-Fi Direct moves the bytes. */
+    private fun sendNearby() {
+        val idx = deviceList.checkedItemPosition
+        if (idx < 0 || idx >= nearbyPeers.size) {
+            sendStatus.text = getString(R.string.pick_device)
+            return
+        }
+        val peer = nearbyPeers[idx]
+        val items = mutableListOf<SendItem>()
+        for (uri in pickedUris) {
+            val name = displayName(uri)
+            val size = querySize(uri)
+            if (size <= 0) {
+                sendStatus.text = getString(R.string.send_failed, "cannot determine size of $name")
+                return
+            }
+            items += SendItem(name, size) {
+                contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw TransferException("cannot read $name")
+            }
+        }
+        sendStatus.text = getString(R.string.nearby_connecting)
+        lifecycleScope.launch {
+            val sender = nearbySender ?: return@launch
+            var progressName = ""
+            var progressStart = 0L
+            try {
+                val saved = sender.send(
+                    peer, items,
+                    onStatus = { name ->
+                        handler.post { sendStatus.text = "${getString(R.string.sending)} $name" }
+                    },
+                    onProgress = { name, sent, total ->
+                        if (name != progressName) {
+                            progressName = name
+                            progressStart = System.nanoTime()
+                        }
+                        val line = ProgressText.line(
+                            this@MainActivity, name, sent, total, progressStart)
+                        handler.post { sendStatus.text = line }
+                    },
+                )
+                sendStatus.text = getString(R.string.sent_ok, saved.joinToString(", "))
+            } catch (e: Exception) {
+                sendStatus.text =
+                    getString(R.string.send_failed, (e.message ?: e.toString()).take(200))
+            }
+        }
+    }
+
+    private fun sendSameWifi() {
+        val idx = deviceList.checkedItemPosition
+        if (idx < 0 || idx >= devices.size) {
+            sendStatus.text = getString(R.string.pick_device)
+            return
+        }
+        val device = devices[idx]
+        sendStatus.text = getString(R.string.sending)
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val client = SendClient(
+                        device.host, device.port,
+                        senderName = "VidGrab-${ownDeviceId()}",
+                        pins = pinStore, deviceId = device.deviceId,
+                    )
+                    client.connect() // handshake only; nothing else sent yet
+                    if (!client.trusted) {
+                        // Dialogs must be built on the main thread (has a Looper);
+                        // this block runs on Dispatchers.IO.
+                        val ok = withContext(Dispatchers.Main) {
+                            askFingerprint(device.serviceName, client.presentedFingerprint!!)
+                        }
+                        if (!ok) {
+                            client.close()
+                            withContext(Dispatchers.Main) {
+                                sendStatus.text = getString(R.string.pair_failed)
+                            }
+                            return@withContext
+                        }
+                        client.confirmTrust()
+                    }
+                    for (uri in pickedUris) {
+                        val name = displayName(uri)
+                        val size = querySize(uri)
+                        if (size < 0) {
+                            throw TransferException("cannot determine size of $name")
+                        }
+                        withContext(Dispatchers.Main) {
+                            sendStatus.text = "${getString(R.string.sending)} $name"
+                        }
+                        val t0 = System.nanoTime()
+                        val saved = client.send(name, size, onProgress = { sent, tot ->
+                            val line = ProgressText.line(
+                                this@MainActivity, name, sent, tot, t0)
+                            handler.post { sendStatus.text = line }
+                        }) {
+                            contentResolver.openInputStream(uri)!!
+                        }
+                        withContext(Dispatchers.Main) {
+                            sendStatus.text = getString(R.string.sent_ok, saved)
+                        }
+                    }
+                    client.close()
+                }
+            } catch (e: PinChangedException) {
+                sendStatus.text = getString(R.string.send_failed, "device identity changed - re-verify on its screen")
+            } catch (e: Exception) {
+                sendStatus.text = getString(R.string.send_failed, (e.message ?: e.toString()).take(200))
+            }
+        }
+    }
+
+    /** Full-fingerprint compare dialog; suspends for the user's decision. */
+    private suspend fun askFingerprint(deviceName: String, fingerprint: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            val grouped = fingerprint.uppercase().chunked(8).chunked(4)
+                .joinToString("\n") { it.joinToString("   ") }
+            val parts = GlassDialog.build(this, getString(R.string.pairing_title),
+                getString(R.string.pairing_instructions, deviceName) + "\n\n" + grouped,
+                getString(R.string.code_matches), { if (cont.isActive) cont.resume(true) },
+                getString(R.string.code_mismatch), { if (cont.isActive) cont.resume(false) },
+                positiveIcon = R.drawable.ic_check)
+            parts.dialog.setOnCancelListener { if (cont.isActive) cont.resume(false) }
+            parts.dialog.show()
+        }
+
+    /** 4-digit code from Nearby's own connection token, compared on both screens. */
+    private suspend fun askNearbyCode(peerName: String, digits: String): Boolean =
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val parts = GlassDialog.build(this@MainActivity, getString(R.string.nearby_code_title),
+                    getString(R.string.nearby_code_peer, peerName),
+                    getString(R.string.code_matches), { if (cont.isActive) cont.resume(true) },
+                    getString(R.string.code_mismatch), { if (cont.isActive) cont.resume(false) },
+                    positiveIcon = R.drawable.ic_check)
+                parts.body.addView(codeView(digits))
+                parts.dialog.setOnCancelListener { if (cont.isActive) cont.resume(false) }
+                parts.dialog.show()
+                codeDialog = parts.dialog
+            }
+        }
+
+    private fun codeView(digits: String): View {
+        val tv = TextView(this)
+        tv.text = NearbyLink.spaced(digits)
+        tv.textSize = 40f
+        tv.letterSpacing = 0.12f
+        tv.gravity = android.view.Gravity.CENTER
+        tv.setTextColor(Ui.primaryText(this))
+        tv.setPadding(0, Ui.dp(tv, 22), 0, Ui.dp(tv, 18))
+        return tv
+    }
+
+    /** Nearby phone asking to connect (receive side): confirm the code. */
+    private fun showIncomingCode(peerName: String, digits: String) {
+        val parts = GlassDialog.build(this, getString(R.string.nearby_code_title),
+            getString(R.string.nearby_code_peer, peerName),
+            getString(R.string.accept), {
+                startService(Intent(this, ReceiveService::class.java)
+                    .setAction(ReceiveService.ACTION_CODE_ACCEPT))
+            },
+            getString(R.string.decline), {
+                startService(Intent(this, ReceiveService::class.java)
+                    .setAction(ReceiveService.ACTION_CODE_DECLINE))
+            }, positiveIcon = R.drawable.ic_check)
+        parts.body.addView(codeView(digits))
+        parts.dialog.setOnCancelListener {
+            startService(Intent(this, ReceiveService::class.java)
+                .setAction(ReceiveService.ACTION_CODE_DECLINE))
+        }
+        parts.dialog.show()
+        codeDialog = parts.dialog
+    }
+
+    /** Copy picked audio files into the download folder so they appear in the library. Originals stay in place.
+     *  A .vgpl/.zip file is treated as a VidGrab playlist bundle: its songs are imported and the playlist is recreated. */
+    private fun importAudioFiles(uris: List<Uri>) {
+        if (!beginOp()) return
+        val post = progressPoster()
+        Thread {
+            var ok = 0; var pls = 0; var failed = 0
+            val sizes = uris.map { querySize(it) }
+            val known = sizes.all { it > 0 }
+            val totalBytes = sizes.sumOf { it.coerceAtLeast(0) }
+            var doneBytes = 0L
+            for ((i, u) in uris.withIndex()) {
+                if (opCancel.get()) break
+                val name = displayName(u)
+                val title = getString(R.string.op_importing, i + 1, uris.size)
+                post(title, name, if (known && totalBytes > 0) doneBytes.toFloat() / totalBytes else i.toFloat() / uris.size)
+                if (name.isEmpty()) { failed++; continue }
+                if (name.endsWith(".vgpl", true) || name.endsWith(".zip", true)) {
+                    val made = importPlaylistBundle(u) { n, total, song ->
+                        post(title, name + " \u00b7 " + n + "/" + total + " " + song, if (total > 0) n.toFloat() / total else 0f)
+                    }
+                    if (made) pls++ else failed++
+                    doneBytes += sizes[i].coerceAtLeast(0)
+                    continue
+                }
+                var out: SaveTarget.Out? = null
+                try {
+                    val mime = contentResolver.getType(u) ?: mimeForName(name)
+                    val target = SaveTarget.open(this, name, mime); out = target
+                    val src = contentResolver.openInputStream(u)
+                    if (src == null) { target.abort(); failed++; continue }
+                    val base = doneBytes
+                    val finished = src.use { input -> target.stream.use { o ->
+                        copyWithProgress(input, o) { b ->
+                            post(title, name, if (known && totalBytes > 0) (base + b).toFloat() / totalBytes else (i + 0.5f) / uris.size)
+                        }
+                    } }
+                    if (finished) { target.commit(); ok++; doneBytes += sizes[i].coerceAtLeast(0) } else target.abort()
+                } catch (_: Exception) { try { out?.abort() } catch (_: Exception) { }; if (!opCancel.get()) failed++ }
+            }
+            var msg = getString(R.string.import_result, ok, pls)
+            if (failed > 0) msg += " \u00b7 " + getString(R.string.import_failed, failed)
+            if (opCancel.get()) msg += " \u00b7 " + getString(R.string.op_stopped)
+            endOp(msg)
+        }.start()
+    }
+
+    /** Limits for one imported playlist bundle: entry count, total uncompressed size and per-song size.
+     *  They stop zip bombs and runaway archives before storage or memory is touched. */
+    private val bundleMaxFiles = 5000
+    private val bundleMaxBytes = 8L * 1024 * 1024 * 1024
+    private val bundleMaxFileBytes = 1L * 1024 * 1024 * 1024
+
+    /** Audio mime for a name, or null when the extension is not one we play. Non-audio bundle entries are skipped. */
+    private fun audioMimeForName(name: String): String? = when (name.substringAfterLast('.', "").lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "m4a", "aac" -> "audio/mp4"
+        "ogg", "opus" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        "flac" -> "audio/flac"
+        else -> null
+    }
+
+    /** Best-guess mime for a picked file whose provider did not report one. */
+    private fun mimeForName(name: String): String = audioMimeForName(name)
+        ?: when (name.substringAfterLast('.', "").lowercase()) {
+            "mp4", "mkv", "mov", "avi" -> "video/mp4"
+            "webm" -> "video/webm"
+            else -> "audio/*"
+        }
+
+    /** Just the file part of a zip entry name: strips directories (../ and absolute paths) and control characters. */
+    private fun entryBaseName(raw: String): String =
+        raw.replace('\\', '/').substringAfterLast('/').filter { it >= ' ' }.trim().trimEnd('.')
+
+    /** Read a .vgpl playlist bundle: extract its songs into the download folder, then recreate the playlist by name.
+     *  Two passes: the first reads only the manifest and entry metadata and enforces the caps; the second streams
+     *  each accepted song straight to disk, aborting any file that grows past the per-song limit. A failed or
+     *  oversized bundle leaves nothing behind. */
+    private fun importPlaylistBundle(u: Uri, onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }): Boolean {
+        return try {
+            var plName = ""
+            var files = 0
+            var total = 0L
+            // Pass 1: playlist name and entry metadata, with caps checked before any byte is written.
+            val okScan = contentResolver.openInputStream(u)?.use { raw ->
+                java.util.zip.ZipInputStream(raw.buffered()).use { zip ->
+                    var e = zip.nextEntry
+                    while (e != null) {
+                        if (!e.isDirectory) {
+                            if (e.name == "playlist.json") {
+                                // The manifest only carries the name; a few KB are plenty.
+                                val buf = java.io.ByteArrayOutputStream()
+                                val tmp = ByteArray(4096)
+                                var left = 64 * 1024
+                                while (left > 0) {
+                                    val n = zip.read(tmp, 0, minOf(tmp.size, left))
+                                    if (n < 0) break
+                                    buf.write(tmp, 0, n); left -= n
+                                }
+                                plName = try { org.json.JSONObject(buf.toString("UTF-8")).optString("name") } catch (_: Exception) { "" }
+                            } else {
+                                val base = entryBaseName(e.name)
+                                if (base.isNotEmpty() && audioMimeForName(base) != null) {
+                                    files++
+                                    total += e.size.coerceAtLeast(0)
+                                }
+                            }
+                        }
+                        zip.closeEntry(); e = zip.nextEntry
+                    }
+                }
+                true
+            } ?: false
+            if (!okScan || plName.isEmpty() || files == 0) return false
+            if (files > bundleMaxFiles || total > bundleMaxBytes) return false
+            // Sane playlist name even from a hostile manifest.
+            val baseName = plName.trim().take(100)
+            var final = baseName
+            var n = 2
+            while (!Playlists.create(this, final)) { final = baseName + " (" + n + ")"; n++ }
+            var added = 0
+            var writtenTotal = 0L
+            // Pass 2: stream each accepted entry to disk. Declared sizes can lie, so real bytes are capped too:
+            // per song while writing, and in total before each new song starts.
+            contentResolver.openInputStream(u)?.use { raw ->
+                java.util.zip.ZipInputStream(raw.buffered()).use { zip ->
+                    var e = zip.nextEntry
+                    while (e != null) {
+                        if (writtenTotal > bundleMaxBytes || opCancel.get()) break
+                        if (!e.isDirectory && e.name != "playlist.json") {
+                            val base = entryBaseName(e.name)
+                            val mime = if (base.isEmpty()) null else audioMimeForName(base)
+                            if (mime != null) {
+                                var out: SaveTarget.Out? = null
+                                try {
+                                    val target = SaveTarget.open(this, FileNames.limit(base), mime); out = target
+                                    val buf = ByteArray(64 * 1024)
+                                    var written = 0L
+                                    var tooBig = false
+                                    while (true) {
+                                        val rd = zip.read(buf)
+                                        if (rd < 0) break
+                                        written += rd
+                                        if (written > bundleMaxFileBytes) { tooBig = true; break }
+                                        target.stream.write(buf, 0, rd)
+                                    }
+                                    if (tooBig) target.abort()
+                                    else { target.commit(); writtenTotal += written; Playlists.add(this, final, target.uri); added++; onProgress(added, files, base) }
+                                } catch (_: Exception) { try { out?.abort() } catch (_: Exception) { } }
+                            }
+                        }
+                        zip.closeEntry(); e = zip.nextEntry
+                    }
+                }
+            }
+            // All songs failed: remove the empty playlist again instead of leaving a shell behind.
+            if (added == 0) { Playlists.delete(this, final); return false }
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx)?.let { return it }
+        }
+        return uri.lastPathSegment ?: "file"
+    }
+
+    /** Declared size of a SAF document, or -1 when the provider won't say. */
+    private fun querySize(uri: Uri): Long {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) return c.getLong(idx)
+        }
+        return try {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        } catch (e: Exception) {
+            -1L
+        }
+    }
+
+    // -------------------------------------------------------------- receive
+
+    private fun ownDeviceId(): String = Identity.loadOrCreate(this).deviceId
+
+    private fun showOwnFingerprint() {
+        val fp = Identity.loadOrCreate(this).fingerprint.uppercase()
+        // Two 8-character blocks per line: four per line overflowed the
+        // card on a 360dp screen.
+        fingerprintText.text = fp.chunked(8).chunked(2)
+            .joinToString("\n") { it.joinToString("   ") }
+    }
+
+    private fun toggleReceive() {
+        if (receiving) {
+            ReceiveService.stop(this)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = if (NearbyLink.available(this)) missingNearbyPermissions() else emptyArray()
+        if (missing.isNotEmpty()) {
+            pendingNearbyAction = { ReceiveService.start(this) }
+            onNearbyDenied = { ReceiveService.start(this) }
+            nearbyPermission.launch(missing)
+            return
+        }
+        ReceiveService.start(this)
+    }
+
+    /** In-app accept/decline for an incoming offer; the notification action
+     *  covers the backgrounded case. Auto-declines with the offer's TTL. */
+    private fun showOfferDialog(text: String) {
+        val autoDecline = Runnable {
+            offerDialog?.let { if (it.isShowing) it.dismiss() }
+            offerDialog = null
+            startService(Intent(this, ReceiveService::class.java)
+                .setAction(ReceiveService.ACTION_DECLINE))
+        }
+        fun answer(action: String) {
+            handler.removeCallbacks(autoDecline)
+            startService(Intent(this, ReceiveService::class.java).setAction(action))
+        }
+        val offerParts = GlassDialog.build(this, getString(R.string.offer_notification_title), text,
+            getString(R.string.accept), { answer(ReceiveService.ACTION_ACCEPT) },
+            getString(R.string.decline), { answer(ReceiveService.ACTION_DECLINE) },
+            positiveIcon = R.drawable.ic_check)
+        offerParts.dialog.setOnCancelListener { answer(ReceiveService.ACTION_DECLINE) }
+        offerParts.dialog.show()
+        offerDialog = offerParts.dialog
+        handler.postDelayed(autoDecline, 60_000)
+    }
+
+    private fun renderReceive(s: ReceiveBus.State) {
+        receiving = s.active
+        receiveButton.text = getString(
+            if (s.active) R.string.receive_stop else R.string.receive_start)
+        receiveStatus.text = when {
+            s.status != null -> s.status
+            s.active && s.nearby -> getString(R.string.receive_active_nearby, s.deviceName ?: "")
+            s.active -> getString(R.string.receive_active, s.deviceName ?: "")
+            else -> getString(R.string.receive_idle)
+        }
+        if (s.active && s.fingerprint != null) {
+            val payload = "vidgrab://connect?h=&fp=${s.fingerprint}&n=${s.deviceName}"
+            receiveQr.setImageBitmap(qrBitmap(payload, 180))
+        } else {
+            receiveQr.setImageBitmap(null)
+        }
+    }
+
+    private fun qrBitmap(payload: String, sizeDp: Int): Bitmap {
+        val size = (sizeDp * resources.displayMetrics.density).toInt()
+        val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, size, size)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) for (y in 0 until size) {
+            bmp.setPixel(x, y, if (matrix.get(x, y)) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
+        }
+        return bmp
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+}

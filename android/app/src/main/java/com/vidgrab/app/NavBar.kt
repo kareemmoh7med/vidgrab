@@ -1,0 +1,119 @@
+package com.vidgrab.app
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.graphics.ColorUtils
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.color.MaterialColors
+
+/** Floating, detached bottom bar: a rounded card with a thin translucent
+ *  border. Only the selected item shows its label. This is layering and
+ *  transparency only; there is no real blur. */
+class NavBar(
+    private val context: Context,
+    private val items: List<Item>,
+    private val onSelect: (Int) -> Unit,
+) {
+    data class Item(val id: Int, val icon: Int, val label: Int)
+
+    val view: MaterialCardView
+    private val row = LinearLayout(context)
+    private val cells = mutableListOf<LinearLayout>()
+    private var selected = -1
+
+    private fun color(attr: Int, fallback: Int) = MaterialColors.getColor(context, attr, fallback)
+
+    init {
+        val dp = context.resources.displayMetrics.density
+        val surface = color(com.google.android.material.R.attr.colorSurface, Color.DKGRAY)
+        val outline = color(com.google.android.material.R.attr.colorOutline, Color.GRAY)
+        // Flat full-width dark bar, deliberately darker than the page behind it so it stands out.
+        view = MaterialCardView(context).apply {
+            radius = 0f
+            cardElevation = 10 * dp
+            setCardBackgroundColor(0xFF0B0A0C.toInt())
+            strokeWidth = 0
+            layoutParams = ViewGroup.MarginLayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, 0, 0) }
+        }
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt())
+        items.forEachIndexed { i, it ->
+            val cell = LinearLayout(context).apply {
+                id = it.id
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                contentDescription = context.getString(it.label)
+                setPadding((2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt(), (4 * dp).toInt())
+                setOnClickListener { select(i) }
+            }
+            val icon = ImageView(context).apply {
+                setImageResource(it.icon)
+                tag = "icon"
+            }
+            // Each icon sits on a round frosted-glass circle.
+            val circle = FrameLayout(context).apply {
+                tag = "circle"
+                background = glassCircle(false, Color.WHITE)
+            }
+            circle.addView(icon, FrameLayout.LayoutParams((24 * dp).toInt(), (24 * dp).toInt(), Gravity.CENTER))
+            cell.addView(circle, LinearLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt()))
+            val label = TextView(context).apply {
+                text = context.getString(it.label)
+                textSize = 10f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                tag = "label"
+                setPadding(0, (3 * dp).toInt(), 0, 0)
+                paint.isFakeBoldText = true
+            }
+            cell.addView(label, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            cells += cell
+            row.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        view.addView(row)
+    }
+
+    private fun glassCircle(on: Boolean, accent: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        val d = context.resources.displayMetrics.density
+        if (on) {
+            setColor(ColorUtils.setAlphaComponent(accent, 0x38))
+            setStroke(d.toInt().coerceAtLeast(1), ColorUtils.setAlphaComponent(accent, 0x99))
+        } else {
+            setColor(0x1AFFFFFF)
+            setStroke(d.toInt().coerceAtLeast(1), 0x2EFFFFFF)
+        }
+    }
+
+    fun select(index: Int) {
+        if (index == selected) { onSelect(index); return }   // re-tap or programmatic return shows the page again
+        selected = index
+        val primary = color(androidx.appcompat.R.attr.colorPrimary, Color.BLUE)
+        val inactive = 0xFF8E8A86.toInt()
+        cells.forEachIndexed { i, cell ->
+            val on = i == index
+            val icon = cell.findViewWithTag<ImageView>("icon")
+            val label = cell.findViewWithTag<TextView>("label")
+            cell.findViewWithTag<View>("circle").background = glassCircle(on, primary)
+            icon.setColorFilter(if (on) primary else inactive)
+            label.setTextColor(if (on) primary else inactive)
+            icon.animate().scaleX(if (on) 1.15f else 1f).scaleY(if (on) 1.15f else 1f).setDuration(160).start()
+        }
+        onSelect(index)
+    }
+}
