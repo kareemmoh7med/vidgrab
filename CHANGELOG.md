@@ -1,0 +1,141 @@
+# Changelog
+
+Short summaries of each version, taken from the repository history. Versions between v1.0 and v1.4.5 were pushed as the commit titles below.
+
+## v1.5.10
+- Player tab opens much faster: the file list is read in the background, a tab that is not on screen is not redrawn, and long lists draw their first rows at once and the rest while you scroll.
+- Selecting files no longer redraws the whole list on every tap, so every row responds the same way, and Select all is instant.
+- Add new card: the plus and its text are centred like the reference player.
+- Export copies the files you select (Select all or tap them), as described in the Export button.
+
+## v1.5.9
+- Import moved from the Downloads page to the Player tab: a large glass Import button on the Videos page (video files), the Songs page (audio files) and the Playlists page (a shared playlist file).
+- Export: a second large glass button on the Videos and Songs pages copies all your videos or songs into a folder you pick (a copy, nothing is moved or deleted).
+- Swipe left or right on a Player page to move to the next or previous page; the page chips still work and follow the swipe.
+- Player pages restyled: plain page chips with the open one filled, larger cover cards for playlists, folders, artists and albums (cover, name, count, two songs), a bigger Add new card, and a mini-player with a progress ring (long-press it to stop).
+- Shared playlist files can now hold up to 5000 songs (was 500, which a 609-song playlist exceeded), 8 GB in total and 1 GB per song. Importing your own files directly has no size or count limit.
+- Playback notification hardened: cover art is applied on the main thread and notification errors are caught, so they cannot close the app.
+
+## v1.5.7
+- New name: VidGrab is now على ذوقي | Ala Zoqi. Every visible place in the app shows the new name; the package id, the Downloads/VidGrab folder and all saved data stay as they are, so updates, downloads, playlists, favorites, covers and lyrics carry over.
+- Import your existing music and videos: a new Import button on the Downloads page opens the system picker (multi-select) and copies audio and video files from other apps (Snaptube and more) into the Downloads/VidGrab folder, so they appear in the Library and the Player with every feature. Originals stay where they are.
+- Paste or edit lyrics for any song from its file menu: a glass dialog with a multiline box saves the words as the sidecar the player already reads. Plain text shows as scrolling words; lines starting with [mm:ss] show in sync. Clearing the box removes the lyrics.
+- Share a whole playlist: inside a playlist tap Share and Ala Zoqi packs the playlist (name + the actual song files) into one .vgpl file you can send any way you like. The recipient taps Import on the Downloads page, picks the file, and gets the playlist recreated with its songs imported.
+- Player tab, reorganised into six categories, each in one place: Videos, Songs, Playlists, Folders, Artists and Albums. Videos shows your videos in a random order. Folders is the topic classification: the app sorts videos and songs into topic folders itself (keywords in Settings > Topic words). Artists and Albums group each artist's and album's songs from saved tags. Playlists show as cards with cover art and a preview of two songs, and a big Add new card makes a playlist.
+- Richer playback notification: media-style notification with cover art, live progress (a seek bar on newer Android, a running elapsed clock on older), and previous, play/pause, next and stop controls, colorized with the app accent as far as Android allows. Uses the AndroidX media library for the media session.
+- Mini-player: when a song (or audio-only video) keeps playing after you close the player, a glass bar at the bottom of the Player tab shows cover, title and artist, with shuffle, play/pause and stop; tapping it reopens the full player at the same position. Playback controls (previous/next, shuffle, repeat) are unchanged.
+
+## v1.5.6
+- Fix: two unescaped apostrophes in the English Help text broke the resource compile of v1.5.5.
+
+## v1.5.5
+- Captions for every downloaded video: VidGrab now remembers each download's link (and site), and the CC button in the player can fetch missing captions later from that link (internet needed once per video). Arabic videos get Arabic captions at once, English videos ask English or Arabic, other languages get a chooser. Translation happens on the phone.
+- New downloads save the video's own captions automatically when the site has them (Settings > Subtitles > Captions with every download, on by default), riding on the same download run so downloads are not slowed.
+- Offline translation languages: a glass popup on the first launch after the update asks which languages to keep on the phone (about 30 MB each, downloaded once, cannot be shipped inside the app), and Settings > Subtitles shows what is downloaded and offers the same picker. Translation then works without the internet.
+- New offline dictionary (Arabic including Egyptian, and English): Settings > Dictionary or CC > Dictionary in the player. Word data: Wiktionary via Kaikki.org and WikDict (CC BY-SA); it looks up words, it does not translate sentences.
+
+## v1.5.4
+- New Player tab (six tabs now): Audio, Video, Shorts, Artists, Albums, Topics, Playlists and Favorites. Artists, albums, topics and playlists open to show their files. The Downloads tab is a plain list again: type chips, search, sort, Trash and selection. The topic keyword editor is at the end of Settings as "Topic words".
+- Help page restyled in the glass look and now covers every feature, including the Player tab.
+- Captions: the .srt saved next to a video is loaded by the player and shown by itself, and a CC button switches language or turns it off. A short message after download says if subtitles were saved or why not.
+- Captions on demand: CC > Captions in another language translates the saved captions on the phone (ML Kit, about 30 MB of language data once, then offline) into a language chosen each time, saves them next to the video and shows them. Speech-to-text is not included.
+- Shorter file names for new downloads (no hashtags, emojis or subscribe lines, about 50 characters).
+- Download notification redesigned: VidGrab colour and icon, progress bar with percent, size, speed and time left.
+- Remaining old-style dialogs and menus (accent colour, icon picker, Settings choice lists, playlist picker, support list, welcome, speed test result, sort menu) now use the glass look.
+- The Made by Ahmed page now shows Rabt (the phone-to-PC link app) with its real icon and a short English and Arabic description.
+
+## v1.5.3
+- "What's new" popup: after an update, the first time the app opens it lists what was added in that version (English and Arabic, glass look, shown once per version).
+- Fix: the Nearby code dialogs no longer fail to compile (setTextColor on a View).
+
+## v1.5.2
+- Subtitles: when the video is saved without subtitles, the app first reads the chosen subtitle directly (one short request, converted to .srt), and only then runs the slower second pass. A rate limit is reported at once instead of after a long wait.
+- Downloads: the selection bar is now a solid dark panel with gold buttons, clearly different from the top bar.
+- Player: Previous and Next video buttons (videos opened from the Files list).
+- Player: smaller buttons, thinner seek bar, and a narrow control bar in landscape.
+- Player: press and hold the video to play at 2x; release returns to the previous speed (a small "2x" shows while held).
+- Player: after a double-tap, further single taps keep skipping 10 s (YouTube style).
+- Downloads: "Set as ringtone" on audio files (asks once for the Android "modify system settings" permission).
+- Settings > App lock: optional lock with the phone fingerprint / screen lock, or your own PIN or password. It asks every time the app is opened again after leaving it, also on the player and share screens. Music keeps playing while the screen is locked. Switch it on or off inside the app.
+- Downloads: long titles (Arabic, emojis, hashtags) no longer break the file name ("File name too long"): the title part is cut by bytes to 64 and every saved name is kept under 120 bytes.
+- Dialogs: delete / trash / download / pairing confirmations use the glass look.
+- Downloads: the background wake lock now lasts 4 hours instead of 1 (a download already ran in a foreground service).
+- Settings > Downloads: choose the download folder with the system folder picker (default stays Downloads/VidGrab), how many downloads run at once (default 4 on Wi-Fi, 2 on mobile data), an optional speed limit, and a switch to allow downloads on mobile data (off means Wi-Fi only). New downloads wait in a queue when the limit is reached.
+- Downloads: rename a file; mark favorites (Favorites filter); your own playlists (create, add, remove, play all); sort by Artist, Album or Topic with sections; a Shorts filter for short vertical videos; set a topic on a file by hand.
+- Settings > Topics: the keywords that group downloads into topics, all editable.
+- Settings > Protected vault: move files out of Downloads into a private vault opened with the app lock.
+- WhatsApp statuses: see the statuses you viewed in WhatsApp and save them (needs picking WhatsApp's .Statuses folder once).
+- Audio downloads now write artist and album tags into the file when the site provides them.
+
+## v1.5.1
+- Player: audio (a song, or a video in "Audio only") keeps playing when the app is off screen or the phone is locked, with a notification to play, pause or stop.
+- Downloads: a selected item now shows a clear check mark.
+
+## v1.5.0
+- Player: the fullscreen button rotates to landscape with hidden system bars and back to portrait on exit.
+- Player: one mode button cycles Repeat, In order, Shuffle, Play once (tied to the Player settings).
+- Player: "Audio only" button turns the picture off and keeps the sound of the same file (no conversion).
+- Downloads: long-press a file to select several, then Delete, Share or Select all. In the trash: Restore or Delete forever.
+- Subtitles: the chooser is now a glass list opened from the Subtitles row (Download page and YouTube picker); the row shows the chosen value.
+- Video player: double-tap the right side to skip forward 10 s, the left side to skip back 10 s, with a small animated indicator. Single tap still shows or hides the controls.
+
+## v1.4.9
+- Progress card shows friendly steps (Preparing, Downloading, Merging, Finishing) with an animated bar instead of raw yt-dlp text. Errors show a plain message, with the technical details behind a Copy details button.
+- Subtitles: auto-generated captions are now kept as .srt, a failed subtitle step no longer drops the video, a second try fetches subtitles alone, and the app says "Subtitles saved: Arabic" or the reason it failed.
+- The menu on each download row is a glass list with icons.
+
+## v1.4.8
+- "Made by Ahmed" page: Facebook and WhatsApp buttons next to GitHub.
+
+## v1.4.7
+- The quality picker opened from the YouTube tab is now a glass dialog with the Subtitles row. The link is read as soon as the picker opens, and the download reuses it.
+- Quality rows on the Download page use frosted glass circles.
+- Settings > Speed: "Run speed test" times each yt-dlp step and copies a report.
+
+## v1.4.6
+- Subtitles for video downloads: real subtitles, auto-generated captions and auto-translated subtitles, chosen per video, with defaults in Settings > Subtitles. Saved inside the video, as a separate `.srt`, or both.
+- Faster start: a link is read once and the result is reused by the download. Optional experimental Fast YouTube mode in Settings > Speed (off by default).
+- New README and this changelog, with design-preview images.
+
+## v1.4.5
+- Notification settings (progress, finished, update).
+- Share the app: send the VidGrab app file to another phone.
+- Faster download start (cache folder, parallel fragments).
+
+## v1.4.3
+- Fix: crash when opening Browse.
+- Browse: Google search.
+- Glass look for the bottom navigation circles.
+
+## v1.4.2
+- Five tabs: Download, Downloads, YouTube, Share, Settings.
+- Share hub (Send, Receive).
+- Glass icons.
+- Windows in-app updater.
+
+## v1.4.1
+- Settings split into sub-pages.
+- Glass UI, new home hero, Downloads tab.
+
+## v1.3.1
+- Fix: theme, color wheel and photo background now apply.
+- Glass dialogs and animated progress.
+
+## v1.3.0
+- App icon choices, photo background, audio covers, lyrics, active downloads list.
+
+## v1.2.3
+- All-in-one update (see the commit history for details).
+
+## v11 (Nov 28)
+- Nearby send between Android phones (Bluetooth + Wi-Fi Direct, no shared Wi-Fi) with a 4-digit code on both screens.
+- Same-Wi-Fi transfer kept as a fallback.
+- Tag-triggered GitHub Actions release.
+
+## v10 (Nov 27)
+- New sand/taupe look, My Files, new browser page and player.
+
+## v1.0.0 (Nov 25 to 27)
+- Video downloads with yt-dlp, YouTube search, in-app browser with a basic ad blocker, file transfer on the local network, English and Arabic.
+
+Between v11 and v1.2.3 there were CI and signing fixes (build memory, stable signing key, skipping a removed tools package).
